@@ -10,6 +10,7 @@ Piracy is not supported.
 ## Load kaiHEN改変
 
 Note: You need an SD card plugged in for kaiHEN改変, either formatted FAT32 or EXFAT.
+Both regular microSD cards (press home on the popup to ignore it) and microSD Express cards work, but SD Express cards are reccomended due to the lack of nags and superior transfer speeds
 
 You are not required to move any files to your SD card.
 
@@ -53,8 +54,6 @@ Notes:
   console even when the host and console can reach each other.
 - Keep the game on internal storage of the console, not SD.
 - FS exploit is still very unstable. At best you might get a 20% success rate.
-- This repo isn't intended to use as an API to build other apps on. Use it for
-  debugging only.
 
 ## One-time setup
 
