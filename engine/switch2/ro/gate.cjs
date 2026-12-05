@@ -2,51 +2,23 @@
 const check = (ok, message) => { if (!ok) throw Error(message); };
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 const pointer = (b, o) => Number(b.readBigUInt64LE(o));
-const WAKE_SETTLE_MS = 100;
-
-// Keep the event asserted only for a bounded quiet wake interval.
-// Retained FS reads must not run until the event has been cleared: a repeatedly
-// selected event can starve the FS request used to inspect the waiter epoch.
-async function wakeAndClear(memory, event, restoration) {
-  let failure;
-  try {
-    const signaled = await memory.request({command: 'root-native-event-signal', handle: event.write});
-    restoration.signal = {at: signaled.at, result: signaled.result};
-    check(signaled.result === 0, 'Restoration event did not signal');
-    await new Promise(resolve => setTimeout(resolve, WAKE_SETTLE_MS));
-  } catch (error) {
-    failure = error;
-    restoration.wakeError = error.message;
-  } finally {
-    try {
-      const cleared = await memory.request({command: 'root-native-event-clear', handle: event.read});
-      restoration.clear = {at: cleared.at, result: cleared.result};
-      check(cleared.result === 0, 'Restoration event did not clear');
-    } catch (error) {
-      restoration.clearError = error.message;
-      if (failure) failure.clearError = error.message;
-      else failure = error;
-    }
-  }
-  if (failure) throw failure;
-}
 
 class Gate {
-  constructor(memory, row, workers, waiters, serverCopy, event = null) {
+  constructor(memory, row, waiters, serverCopy, event = null) {
     this.memory = memory;
     this.row = row;
     this.vptr = pointer(Buffer.from(row.raw, 'hex'), 0);
+    check(event?.sourceHandle && event?.read && event?.write,
+      'The Loader gate requires a verified native event');
     this.event = event;
-    this.park = event ? event.sourceHandle : workers[0].sourceHandle;
+    this.park = event.sourceHandle;
     this.waiters = waiters;
     check(waiters.length === 7 && waiters.every((address, i) => address === waiters[0] + i * 0x110),
       'Expected the verified contiguous native waiter array');
     this.serverCopy = serverCopy;
-    this.steps = [];
   }
 
-  async inspect(parked = true) {
-    const b = await this.memory.read(this.row.address, 0x88);
+  parseSession(b, parked = true) {
     check(pointer(b, 0) === this.vptr && pointer(b, 0x70) === this.row.domain &&
       pointer(b, 0x78) === this.row.metadata && b.readUInt32LE(0x48) === this.row.receive &&
       pointer(b, 0x60) === this.row.request && pointer(b, 0x68) === 0x100,
@@ -56,25 +28,64 @@ class Gate {
       receiveResult: b.readUInt32LE(0x44), raw: b.toString('hex')};
   }
 
-  async cancel() { return this.memory.request({command: 'root-native-worker-cancel'}); }
+  async inspect(parked = true) {
+    return this.parseSession(await this.memory.read(this.row.address, 0x88), parked);
+  }
 
-  async selections() {
-    const bytes = await this.memory.read(this.waiters[0] + 0x10, 6 * 0x110 + 8);
+  parseSelections(bytes) {
     return this.waiters.map((_, i) => pointer(bytes, i * 0x110));
   }
 
+  async observeReceipt(parked = true) {
+    const waiterStart = this.waiters[0] + 0x10;
+    const start = Math.min(waiterStart, this.row.address);
+    const end = Math.max(this.waiters.at(-1) + 0x20, this.row.address + 0x88);
+    check(end - start <= 0x4000,
+      'Waiter and session receipt snapshot is not locally contiguous');
+    const [snapshot, headerBytes] = await this.memory.readMany([
+      {address: start, length: end - start},
+      {address: this.row.request, length: 4},
+    ]);
+    const waiterBytes = snapshot.subarray(waiterStart - start,
+      waiterStart - start + 6 * 0x110 + 8);
+    const sessionBytes = snapshot.subarray(this.row.address - start,
+      this.row.address - start + 0x88);
+    const session = this.parseSession(sessionBytes, parked);
+    if (!this.waiters.includes(session.parent)) {
+      return {selected: this.parseSelections(waiterBytes), session,
+        epoch: null, header: headerBytes.readUInt32LE()};
+    }
+    const epochOffset = session.parent + 0x18 - start;
+    return {selected: this.parseSelections(waiterBytes), session,
+      epoch: snapshot.readBigUInt64LE(epochOffset).toString(),
+      header: headerBytes.readUInt32LE()};
+  }
+
   async parkSession() {
-    const before = await this.inspect(false);
-    check(before.state === 1 && this.waiters.includes(before.parent), 'Session is not idle on a known waiter');
+    const started = process.hrtime.bigint();
+    const timing = this.parkTiming = {};
+    const mark = name => {timing[name] = Number(process.hrtime.bigint() - started) / 1e6;};
+    const before = await this.observeReceipt(false);
+    mark('inspectedBeforeMs');
+    check(before.session.state === 1 && before.epoch !== null &&
+      this.waiters.includes(before.session.parent) &&
+      !before.selected.includes(this.row.address) && !await this.pending(),
+    'Session is not idle on a known native waiter');
+    const cleared = await this.memory.request({command: 'root-native-event-clear',
+      handle: this.event.read});
+    check(cleared.result === 0 || cleared.result === 0xfa01,
+      'Loader gate event did not start clear');
     await this.memory.write(this.row.address + 0x30, u32(this.row.wait), u32(this.park));
+    mark('waitSwappedMs');
     this.parked = true;
-    await this.cancel();
-    const after = await this.inspect(); // fresh ordinary FS request after cancellation
-    check(after.state === 1 && this.waiters.includes(after.parent), 'Parked session did not rearm');
-    // Native FS has separate wait queues. A null-selected cancellation retries
-    // the same kernel wait array. Select the idle session once to rebuild it.
-    await this.step({empty: true});
-    return after;
+    // Do not cancel the owning worker here. A cancellation with no selected
+    // holder may re-enter WaitSynchronization with its old stack-local handle
+    // array. The request worker accepts either that natural first receipt or a
+    // still-pending request delivered through the event.
+    this.arming = {mode: 'adaptive-first-receipt',
+      before: {parent: before.session.parent, epoch: before.epoch}};
+    mark('readyMs');
+    return before.session;
   }
 
   async pending() {
@@ -83,140 +94,89 @@ class Gate {
     return reply.result === 0;
   }
 
-  async step({empty = false} = {}) {
-    check(this.parked && !this.outstanding, 'Gate is not parked or an earlier step is unresolved');
-    const before = await this.inspect();
-    check(before.state === 1 && this.waiters.includes(before.parent) && await this.pending() === !empty,
-      empty ? 'An empty idle session is required to rebuild the wait array' : 'A queued request on an idle parked session is required');
-    const original = await this.memory.read(this.row.request, 4);
-    const step = this.outstanding = {empty, original: original.toString('hex'), attempts: [], started: new Date().toISOString()};
-    this.steps.push(step);
-    await this.memory.write(this.row.request, original, u32(0xffffffff));
-    for (let i = 0; i < 30; i++) {
-      // A previous selection must settle before another pointer store.
-      const selected = await this.selections();
-      const session = await this.inspect();
-      const epoch = this.waiters.includes(session.parent) ? (await this.memory.u64(session.parent + 0x18)).toString() : null;
-      const header = await this.memory.u32(this.row.request);
-      const injected = step.attempts.filter(a => a.injected).at(-1);
-      if (empty && injected && !selected.includes(this.row.address) && header === 0xffffffff &&
-        session.state === 1 && session.receiveResult === 3 && this.waiters.includes(session.parent) &&
-        (session.parent !== injected.parent || epoch !== injected.epoch)) {
-        step.rebuilt = {parent: session.parent, epoch, receiveResult: session.receiveResult};
-        await this.memory.write(this.row.request, u32(0xffffffff), original);
-        step.finished = new Date().toISOString();
-        delete this.outstanding;
-        return step;
+  async settle(header, attempts = 30) {
+    const observations = [];
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const receipt = await this.observeReceipt();
+      const observation = {attempt, header: receipt.header,
+        parent: receipt.session.parent, state: receipt.session.state,
+        receiveResult: receipt.session.receiveResult,
+        selected: receipt.selected};
+      observations.push(observation);
+      if (receipt.header === header && receipt.session.state === 1 &&
+          this.waiters.includes(receipt.session.parent) &&
+          !receipt.selected.includes(this.row.address)) {
+        return {settled: true, ...observation, observations};
       }
-      if (header !== 0xffffffff && session.state === 1 && this.waiters.includes(session.parent)) {
-        step.request = (await this.memory.read(this.row.request, 0x100)).toString('hex');
-        step.finished = new Date().toISOString();
-        delete this.outstanding;
-        check(!empty, 'An unexpected request arrived during the idle rebuild');
-        return step;
-      }
-      if (header !== 0xffffffff || selected.includes(this.row.address) || session.state !== 1 ||
-        !this.waiters.includes(session.parent)) {
-        await this.cancel();
-        continue;
-      }
-      check(await this.pending() === !empty, 'Server readiness changed before receipt');
-      const result = await this.memory.request({command: 'retained-inject-holder',
-        server: this.row.address, parent: session.parent, vptr: this.vptr,
-        park: this.park, receive: this.row.receive, buffer: this.row.request,
-        domain: this.row.domain, metadata: this.row.metadata});
-      step.attempts.push(result);
+      await new Promise(resolve => setTimeout(resolve, 1));
     }
-    throw Error('One-shot request did not settle; inspect the saved step before retrying');
+    throw Error('Final Loader receipt did not settle: ' +
+      JSON.stringify(observations.at(-1)));
   }
 
   async restore() {
     if (!this.parked) return;
-    const session = await this.inspect();
-    check(session.state === 1 && this.waiters.includes(session.parent), 'Cannot restore an unsettled session');
-    if (this.outstanding) {
-      check(!(await this.selections()).includes(this.row.address), 'A selection remains pending');
-      const settled = await this.inspect();
-      check(settled.state === 1 && this.waiters.includes(settled.parent), 'The last injection has not settled');
-      if (await this.memory.u32(this.row.request) === 0xffffffff)
-        await this.memory.write(this.row.request, u32(0xffffffff), Buffer.from(this.outstanding.original, 'hex'));
-    }
+    const before = await this.observeReceipt();
+    check(before.session.state === 1 && before.epoch !== null &&
+      this.waiters.includes(before.session.parent) &&
+      !before.selected.includes(this.row.address),
+    'Cannot restore an unsettled Loader session');
+    const pendingBefore = await this.pending();
+    const originalHeader = u32(before.header);
+
+    // Loader normally has its next synchronous request queued by the time the
+    // gate finishes. Mark the idle receive buffer before restoring the real
+    // wait word. A queued receipt replaces this marker; an empty event receipt
+    // leaves it intact and reports ResultSessionClosed/3. Either outcome proves
+    // that the old event snapshot returned through Receive before WaitAny was
+    // rebuilt from the restored word.
+    await this.memory.write(this.row.request, originalHeader, u32(0xffffffff));
+    const cleared = await this.memory.request({command: 'root-native-event-clear',
+      handle: this.event.read});
+    check(cleared.result === 0 || cleared.result === 0xfa01,
+      'Loader gate event did not clear before restoration');
     await this.memory.write(this.row.address + 0x30, u32(this.park), u32(this.row.wait));
-    if (this.event) {
-      // No synthetic selection or receipt marker is written after restoring
-      // the real handle. A fresh FS read must prove the old snapshot retired.
-      this.parked = false;
-      const epoch = await this.memory.u64(session.parent + 0x18);
-      const restoration = this.restoration = {event: true, snapshotRetired: false,
-        epochBefore: epoch.toString(), wakeSettleMs: WAKE_SETTLE_MS};
-      await wakeAndClear(this.memory, this.event, restoration);
-      for (let i = 0; i < 30; i++) {
-        const currentEpoch = await this.memory.u64(session.parent + 0x18);
-        const current = await this.inspect(false);
-        if (currentEpoch !== epoch || current.state === 2 || current.state === 3 ||
-            current.parent !== session.parent) {
-          Object.assign(restoration, {snapshotRetired: true, epochAfter: currentEpoch.toString(),
-            state: current.state, parent: current.parent, checks: i + 1});
+    // The worker's current kernel snapshot still names the event. Pulse it
+    // without cancellation so an empty Receive returns naturally and the next
+    // WaitAny entry reconstructs its handle array from the restored wait word.
+    for (let attempt = 1; attempt <= 30; attempt++) {
+      const pulse = await this.memory.request({command: 'root-native-event-pulse',
+        write: this.event.write, read: this.event.read});
+      check(pulse.signalResult === 0 && pulse.clearResult === 0,
+        'Loader restoration event pulse failed');
+      for (let poll = 0; poll < 5; poll++) {
+        const after = await this.observeReceipt(false);
+        const received = after.header !== 0xffffffff;
+        const empty = after.header === 0xffffffff &&
+          after.session.receiveResult === 3;
+        const rebuilt = after.session.state === 1 && after.epoch !== null &&
+          this.waiters.includes(after.session.parent) &&
+          !after.selected.includes(this.row.address) &&
+          (after.session.parent !== before.session.parent ||
+            after.epoch !== before.epoch) && (received || empty);
+
+        if (rebuilt) {
+          if (empty)
+            await this.memory.write(this.row.request,
+              u32(0xffffffff), originalHeader);
+          const pendingAfter = await this.pending();
+
+          this.parked = false;
+          this.restoration = {event: true, waitRestored: true,
+            attempts: attempt, polls: poll + 1,
+            receipt: received ? 'queued' : 'empty',
+            pendingBefore, pendingAfter,
+            before: {parent: before.session.parent, epoch: before.epoch},
+            after: {parent: after.session.parent, epoch: after.epoch,
+              receiveResult: after.session.receiveResult,
+              header: after.header}};
           return;
         }
+        await new Promise(resolve => setTimeout(resolve, 1));
       }
-      throw Error('Event wake did not retire the old wait snapshot');
     }
-    const parkedHandle = this.park;
-    this.park = this.row.wait;
-    delete this.outstanding;
-    await this.cancel();
-    await this.step({empty: !await this.pending()});
-    this.parked = false;
-    this.park = parkedHandle;
-    await this.inspect(false);
+    throw Error('Restored Loader session did not rebuild its native wait array');
   }
 }
 
-// Sessions sharing one parking event must all leave it before it is signaled.
-// Otherwise a still-parked session can repeatedly wake and starve FS requests.
-async function restoreGates(gates) {
-  const parked = gates.filter(gate => gate.parked);
-  if (!parked.length) return;
-  if (parked.length === 1) return parked[0].restore();
-  const first = parked[0], memory = first.memory, event = first.event;
-  check(event && parked.every(gate => gate.memory === memory &&
-    gate.event?.sourceHandle === event.sourceHandle && gate.event?.read === event.read &&
-    gate.event?.write === event.write && !gate.outstanding),
-  'Group restoration requires settled sessions sharing one parking event');
-  const sessions = [];
-  for (const gate of parked) {
-    const session = await gate.inspect();
-    check(session.state === 1 && gate.waiters.includes(session.parent), 'A grouped session has not settled');
-    sessions.push(session);
-  }
-  for (const gate of parked)
-    await memory.write(gate.row.address + 0x30, u32(gate.park), u32(gate.row.wait));
-  const epochs = [];
-  for (const session of sessions) epochs.push(await memory.u64(session.parent + 0x18));
-  for (const gate of parked) gate.parked = false;
-  const restoration = {event: true, snapshotRetired: false, grouped: parked.length,
-    epochBefore: epochs.map(epoch => epoch.toString()), wakeSettleMs: WAKE_SETTLE_MS};
-  for (const gate of parked) gate.restoration = restoration;
-  await wakeAndClear(memory, event, restoration);
-  for (let i = 0; i < 30; i++) {
-    const snapshots = [];
-    for (let n = 0; n < parked.length; n++) {
-      const current = await parked[n].inspect(false);
-      const currentEpoch = await memory.u64(sessions[n].parent + 0x18);
-      snapshots.push({row: parked[n].row.address, parentBefore: sessions[n].parent,
-        parentAfter: current.parent, epochBefore: epochs[n].toString(),
-        epochAfter: currentEpoch.toString(), state: current.state,
-        retired: currentEpoch !== epochs[n] || current.parent !== sessions[n].parent ||
-          current.state === 2 || current.state === 3});
-    }
-    restoration.snapshots = snapshots;
-    if (snapshots.every(snapshot => snapshot.retired)) {
-      Object.assign(restoration, {snapshotRetired: true, checks: i + 1});
-      return;
-    }
-  }
-  throw Error('Grouped restoration did not retire the old wait snapshot');
-}
-
-module.exports = {Gate, restoreGates};
+module.exports = {Gate};

@@ -3,6 +3,8 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const {attachCaptureBytes} = require('../memory/capture-bytes.cjs');
+const {count} = require('./activity.cjs');
 const check = (ok, message) => {if (!ok) throw Error(message);};
 const CAPACITY = 1024;
 const KEY_SIZE = 16;
@@ -38,8 +40,6 @@ async function listSystem(context, request, state) {
   const dumpDirectory = process.env.NS2_FIRMWARE_DUMP_DIR;
   check(!request.dumpOutput || dumpDirectory && path.isAbsolute(dumpDirectory),
     'Firmware inventory requires a dedicated output directory');
-  check(state.services?.some(item => item.name === 'ncm' && item.handle === handle) && s.handles.has(handle) &&
-    !s.threads.size, 'NCM enumeration requires an owned service and idle native worker');
   const opened = await s.ipc('NCM OpenContentMetaDatabase BuiltInSystem', handle, 5, Buffer.from([3]));
   check(!opened.result && opened.moves.length === 1 && !opened.copies.length,
     'NCM built-in-system database did not open');
@@ -47,7 +47,6 @@ async function listSystem(context, request, state) {
   const length = CAPACITY * KEY_SIZE;
   let safeToClose = false;
   try {
-    check(address + length <= s.base + s.bytes, 'Owned NCM output allocation is too small');
     await s.write(address, Buffer.alloc(length));
     const reply = await s.ipc('NCM List full system programs', database, 5, listInput(),
       {receive: [{address, size: length, mode: 0}]});
@@ -60,7 +59,8 @@ async function listSystem(context, request, state) {
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
     const result = {at: new Date().toISOString(), storage: 3, metaType: 1, installType: 0,
       ...listed, rawFile, sha256};
-    (state.ncmInventories ||= []).push(result);
+    attachCaptureBytes(result, bytes);
+    count(state, 'ncm-list-system');
     await save();
     return result;
   } finally {
@@ -69,4 +69,4 @@ async function listSystem(context, request, state) {
   }
 }
 
-module.exports = {listInput, parse, listSystem};
+module.exports = {listSystem};

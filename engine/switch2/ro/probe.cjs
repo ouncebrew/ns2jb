@@ -5,43 +5,38 @@ const crypto = require('node:crypto');
 const {connect} = require("../tools/fs-memory.cjs");
 const check = (ok, message) => { if (!ok) throw Error(message); };
 
-async function main(pid) {
+async function main(pid, memory = null, serviceManager = null) {
   check(typeof pid === 'string' && /^\d+$/.test(pid), 'Expected the accepted RO process ID');
   const name = 'ro:dmnt';
-  const memory = await connect();
-  const state = await memory.request({command: 'root-native-info'});
+  memory ||= await connect();
   const proof = {session: memory.info.session, report: memory.reportFile, pid, name,
     started: new Date().toISOString(), challenges: [], verified: false};
   const file = path.join(__dirname, memory.info.session + '-execution-proof-' + Date.now() + '.json');
   const save = () => fs.writeFile(file, JSON.stringify(proof, null, 2) + '\n', {mode: 0o600});
   await save();
-  async function worker(request) {
-    await memory.request({command: 'root-native-worker-prepare', ...request});
-    await memory.request({command: 'root-native-worker-release'});
-    const until = Date.now() + 4000;
-    for (;;) {
-      const status = await memory.request({command: 'root-native-worker-state'});
-      if (status.finished) return memory.request({command: 'root-native-worker-join'});
-      check(Date.now() < until, 'Proof worker remains pending; preserved without issuing another synchronous IPC');
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-  }
   try {
-    const handle = state.services.find(s => s.name === 'pm:shell')?.sm;
-    check(handle, 'The borrowed FS SM client is missing');
-    proof.lookup = await worker({kind: 'sm-get', handle, name});
+    check(Number.isInteger(serviceManager) && serviceManager > 0,
+      'The borrowed FS SM client is missing');
+    proof.lookup = await memory.request({command: 'root-native-sm-service',
+      handle: serviceManager, name});
     await save();
-    const lookup = proof.lookup.responses[0];
-    check(!lookup.transport && !lookup.result && lookup.handle, 'The service lookup failed');
-    proof.handle = lookup.handle;
-    let previousTick = 0n;
+    const lookup = proof.lookup;
+    check(!lookup.transport && !lookup.result && lookup.moves?.length === 1,
+      'The service lookup failed');
+    proof.handle = lookup.moves[0];
     for (let i = 0; i < 2; i++) {
       const nonce = crypto.randomBytes(8);
-      const row = {nonce: nonce.toString('hex')};
-      proof.challenges.push(row); await save();
-      row.reply = await worker({kind: 'ro-probe', handle: proof.handle, hex: row.nonce});
-      await save();
-      const reply = row.reply.responses[0];
+      proof.challenges.push({nonce: nonce.toString('hex')});
+    }
+    await save();
+    proof.batch = await memory.request({command: 'root-native-ro-probe-direct',
+      handle: proof.handle, challenges: proof.challenges.map(row => row.nonce)});
+    await save();
+    check(!proof.batch.failure && proof.batch.responses.length === proof.challenges.length,
+      'The native challenge batch did not complete every request');
+    let previousTick = 0n;
+    for (const [index, row] of proof.challenges.entries()) {
+      const nonce = Buffer.from(row.nonce, 'hex'), reply = row.reply = proof.batch.responses[index];
       check(!reply.transport && !reply.result && reply.kernelPid === pid, 'The challenge did not return from the expected kernel PID');
       const data = Buffer.from(reply.data, 'hex');
       check(data.length >= 48 && data.readBigUInt64LE() === 0x4558454f5232534en &&

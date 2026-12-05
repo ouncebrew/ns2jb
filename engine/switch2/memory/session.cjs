@@ -1,5 +1,4 @@
 // Bind ordinary FS experiments to the current, freshly verified application.
-const fs = require('node:fs/promises');
 const path = require('node:path');
 const check = (ok, message) => { if (!ok) throw Error(message); };
 const u64 = value => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };

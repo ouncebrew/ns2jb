@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
-const {createWriteStream} = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const crypto = require('node:crypto');
-const {spawn} = require('node:child_process');
-const readline = require('node:readline');
+const util = require('node:util');
 const {listen} = require('./engine/lib/connection.cjs');
 const {NativeClient} = require('./engine/lib/native.cjs');
 const {qualify} = require('./engine/lib/qualify.cjs');
@@ -18,6 +16,7 @@ const DUMP_MARKER = '.ns2jb-firmware-dump.json';
 
 async function prepareDumpDirectory(root = path.join(__dirname, 'dumps')) {
   const parent = path.dirname(root);
+  await fs.mkdir(parent, {recursive: true, mode: 0o700});
   const previous = await fs.lstat(root).catch(error => {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -32,7 +31,7 @@ async function prepareDumpDirectory(root = path.join(__dirname, 'dumps')) {
     });
     if (!marker || marker.kind !== 'ns2jb-system-code-dump' || marker.version !== 1) {
       if ((await fs.readdir(root)).length)
-        throw Error('Refusing to clean an unrecognized nonempty dumps directory: ' + root);
+        throw Error('Refusing to clean an unrecognized nonempty dump directory: ' + root);
     }
     await fs.rm(root, {recursive: true});
   }
@@ -41,6 +40,28 @@ async function prepareDumpDirectory(root = path.join(__dirname, 'dumps')) {
     kind: 'ns2jb-system-code-dump', version: 1, started: new Date().toISOString()
   }, null, 2) + '\n', {flag: 'wx', mode: 0o600});
   return {root, cleaned: !!previous};
+}
+
+async function prepareFirmwareDump(session) {
+  if (typeof session !== 'string' || !/^switch2-[A-Za-z0-9]+(?:-a[0-9]{3})?$/.test(session))
+    throw Error('Invalid firmware-dump session name');
+  const parent = path.join(__dirname, 'dumps');
+  await fs.mkdir(parent, {recursive: true, mode: 0o700});
+  const space = await fs.statfs(parent);
+  if (BigInt(space.bavail) * BigInt(space.bsize) < 512n * 1024n * 1024n)
+    throw Error('The optional system-code dump needs at least 512 MiB free on the computer before starting.');
+  const prepared = await prepareDumpDirectory(path.join(parent, session));
+  if (prepared.cleaned) console.log('Previous partial system-code dump removed from ' + prepared.root);
+  console.log('System-code dump folder: ' + prepared.root);
+  return prepared.root;
+}
+
+async function completedFirmwareDump(dumpDirectory) {
+  const journal = JSON.parse(await fs.readFile(path.join(dumpDirectory, 'firmware-dump.json')));
+  if (!journal.complete || !journal.inventory || !Array.isArray(journal.entries) ||
+      journal.entries.length !== journal.inventory.total)
+    throw Error('The system-code dump did not finish.');
+  return journal;
 }
 
 function addresses(interfaces = os.networkInterfaces()) {
@@ -68,12 +89,13 @@ async function chooseHost(args) {
 }
 
 function connectCommand(host, basicArgs = 5) {
-  if (![5, 9].includes(basicArgs)) throw Error('NS2_BASIC_ARITY must be 5 or 9');
-  return `V=START(${[port, ...host.split('.'), ...(basicArgs === 9 ? [0, 0, 0, 0] : [])].join(',')})`;
+  if (![5, 9].includes(basicArgs)) throw Error('Bootstrap argument count must be 5 or 9');
+  return `V=START(${[port, ...host.split('.'),
+    ...(basicArgs === 9 ? [0, 0, 0, 0] : [])].join(',')})`;
 }
 
 async function sourceDigest() {
-  const names = ['run.cjs', 'rpc.cjs', 'bootstrap.bas'];
+  const names = ['run.cjs', 'rpc.cjs', 'dump-firmware.cjs', 'bootstrap.bas'];
   async function walk(folder) {
     for (const entry of await fs.readdir(path.join(__dirname, folder), {withFileTypes: true})) {
       const name = folder + '/' + entry.name;
@@ -89,189 +111,204 @@ async function sourceDigest() {
   return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
-async function startEngine(directory, dumpDirectory = null, held = false) {
+async function runEngine(directory, {dumpDirectory = null,
+  repairTagLanguage = false, holdRpc = false} = {}) {
+  if (dumpDirectory && repairTagLanguage)
+    throw Error('Only one special operation may run at a time');
   const log = await fs.open(path.join(directory, 'run.log'), 'wx', 0o600);
-  const output = createWriteStream(null, {fd: log.fd, autoClose: false});
-  const child = spawn(process.execPath, [path.join(directory, 'switch2/pipeline.cjs'),
-    ...(dumpDirectory ? ['--dump-firmware'] : []), ...(held ? ['--hold-rpc'] : [])],
-    {cwd: directory, stdio: ['ignore', 'pipe', 'pipe', ...(held ? ['ipc'] : [])], windowsHide: true,
-      env: {...process.env, ...(dumpDirectory ? {NS2_FIRMWARE_DUMP_DIR: dumpDirectory} : {})}});
-  child.stdout.pipe(output, {end: false});
-  child.stderr.pipe(output, {end: false});
-  const lines = readline.createInterface({input: child.stdout});
-  lines.on('line', line => {
-    if (/^[1-4]\/4 |^Firmware: /.test(line)) console.log(line);
-  });
-  let childError;
-  child.once('error', error => {childError = error;});
-  output.once('error', error => {childError = error; child.kill('SIGTERM');});
-  const finished = new Promise(resolve => child.once('close', (code, signal) => resolve({code, signal})))
-    .then(async outcome => {
-    if (!output.destroyed)
-      await new Promise((resolve, reject) => {output.once('error', reject); output.end(resolve);});
-    await log.close();
-    return {...outcome, error: childError};
-  });
-  const ready = held ? new Promise((resolve, reject) => {
-    const message = value => {
-      if (value?.type !== 'held-ready') return;
-      child.removeListener('message', message);
-      resolve(value);
+  const originalDirectory = process.cwd();
+  const originalLog = console.log, originalError = console.error;
+  const environment = {
+    NS2_FIRMWARE_DUMP_DIR: process.env.NS2_FIRMWARE_DUMP_DIR,
+  };
+  let logQueue = Promise.resolve();
+  const append = (...values) => {
+    const line = util.format(...values) + '\n';
+    logQueue = logQueue.then(() => log.appendFile(line));
+    return line;
+  };
+  try {
+    const entry = repairTagLanguage ?
+      'tag-repair-pipeline.cjs' : 'pipeline.cjs';
+    const args = [
+      ...(dumpDirectory ? ['--dump-firmware'] : []),
+      ...(holdRpc ? ['--hold-rpc'] : []),
+    ];
+    if (dumpDirectory) process.env.NS2_FIRMWARE_DUMP_DIR = dumpDirectory;
+    process.chdir(directory);
+    console.log = (...values) => {
+      const line = append(...values).trimEnd();
+      if (/^[1-4]\/[1-4] |^Firmware: |^Save: |^Repair: /.test(line)) originalLog(line);
     };
-    child.on('message', message);
-    finished.then(outcome => {
-      child.removeListener('message', message);
-      reject(outcome.error || Error('The FS endpoint exited before the held session was ready.'));
-    }, reject);
-  }) : null;
-  let releaseSent = false;
-  return {child, finished, ready,
-    async release() {
-      if (held && !releaseSent && child.connected) {
-        releaseSent = true;
-        child.send({type: 'release'});
-      }
-      return finished;
-    }};
+    console.error = (...values) => {append(...values);};
+    const implementation = require(path.join(directory, 'switch2', entry));
+    if (typeof implementation.main !== 'function')
+      throw Error(entry + ' has no in-process entry point');
+    return await implementation.main(args);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+    process.chdir(originalDirectory);
+    for (const [name, value] of Object.entries(environment)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await logQueue;
+    await log.close();
+  }
 }
 
-function checkEngine(outcome) {
-  if (outcome.error) throw outcome.error;
-  if (outcome.code !== 0)
-    throw Error('The run stopped. Keep the runs folder and restart the console before trying again.');
-}
-
-function waitForRpcStop(connection, signals = process, engineFinished = null) {
+function waitForStop(native) {
   return new Promise(resolve => {
-    const socket = connection.socket;
-    let settled = false;
-    const finish = reason => {
-      if (settled) return;
-      settled = true;
-      signals.removeListener('SIGINT', interrupt);
-      signals.removeListener('SIGTERM', terminate);
-      socket.removeListener('close', disconnected);
-      resolve(reason);
+    let done = false;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      process.off('SIGINT', interrupt);
+      process.off('SIGTERM', terminate);
+      native.connection.socket.off('close', disconnect);
+      resolve(value);
     };
     const interrupt = () => finish('SIGINT');
     const terminate = () => finish('SIGTERM');
-    const disconnected = () => finish('disconnected');
-    signals.once('SIGINT', interrupt);
-    signals.once('SIGTERM', terminate);
-    socket.once('close', disconnected);
-    if (engineFinished) engineFinished.then(() => finish('engine-exited'), () => finish('engine-exited'));
-    if (connection.error || socket.destroyed) finish('disconnected');
+    const disconnect = () => finish('disconnected');
+    process.once('SIGINT', interrupt);
+    process.once('SIGTERM', terminate);
+    native.connection.socket.once('close', disconnect);
+    if (native.connection.error || native.connection.socket.destroyed)
+      finish('disconnected');
   });
 }
 
 async function main(args = process.argv.slice(2)) {
+  const roFrontend = Boolean(process.env.NS2_RO_IMAGE);
+  const rpcMode = args.includes('--rpc');
+  args = args.filter(arg => arg !== '--rpc');
   if (args.length === 1 && args[0] === '--help') {
-    console.log('Usage: node run.cjs [--rpc] [--dump-firmware] [computer-IP]\n' +
+    console.log('Usage:\n' +
+      '  node run.cjs [computer-IP]\n' +
+      '  node run.cjs --rpc [computer-IP]\n' +
+      '  node run.cjs --dump-firmware [computer-IP]\n' +
+      '  node run.cjs --repair-tag-language [computer-IP]\n' +
+      '  node run.cjs --bootstrap-only [computer-IP]\n' +
       'Switch 2 only. No npm install required. See README.md for the BASIC setup.');
     return;
   }
-  const roFrontend = Boolean(process.env.NS2_RO_IMAGE);
-  const rpcMode = args.includes('--rpc') || process.env.NS2_RPC_MODE === '1';
-  const dumpFirmware = args.includes('--dump-firmware');
-  if (roFrontend && dumpFirmware) throw Error('RO frontend experiment does not run the FS dump demo.');
-  const host = await chooseHost(args.filter(arg => arg !== '--rpc' && arg !== '--dump-firmware'));
-  const basicArgs = Number(process.env.NS2_BASIC_ARITY || 5);
-  const command = connectCommand(host, basicArgs);
+  let mode = 'exploit', hostArgs = args;
+  if (args[0] === '--dump-firmware') {
+    mode = 'firmware-dump'; hostArgs = args.slice(1);
+  } else if (args[0] === '--repair-tag-language') {
+    mode = 'repair-tags';
+    hostArgs = args.slice(1);
+  } else if (args[0] === '--bootstrap-only') {
+    mode = 'bootstrap-only'; hostArgs = args.slice(1);
+  }
+  const dumpFirmware = mode === 'firmware-dump';
+  if (roFrontend && dumpFirmware)
+    throw Error('The RO frontend handoff does not run the firmware dump');
+  if (rpcMode && !['exploit', 'firmware-dump'].includes(mode))
+    throw Error('--rpc can be combined only with the exploit or firmware dump');
+  const host = await chooseHost(hostArgs);
+  const command = connectCommand(host);
   const workspace = path.join(__dirname, 'runs');
   await fs.mkdir(workspace, {recursive: true, mode: 0o700});
-  let dumpDirectory;
-  if (dumpFirmware) {
-    const space = await fs.statfs(workspace);
-    if (BigInt(space.bavail) * BigInt(space.bsize) < 512n * 1024n * 1024n)
-      throw Error('The optional system-code dump needs at least 512 MiB free on the computer before starting.');
-    const prepared = await prepareDumpDirectory();
-    dumpDirectory = prepared.root;
-    if (prepared.cleaned) console.log('Previous system-code dump removed from ' + dumpDirectory);
-    console.log('System-code dump folder: ' + dumpDirectory);
-  }
   const directory = await fs.mkdtemp(path.join(workspace, 'switch2-'));
+  const session = path.basename(directory);
+  const dumpDirectory = dumpFirmware ? await prepareFirmwareDump(session) : null;
   await fs.writeFile(path.join(directory, 'connect.txt'), command + '\n', {mode: 0o600});
-  const result = {platform: 2, sourceSha256: await sourceDigest(), started: new Date().toISOString(), verified: false};
-  let native, bridge, engine, failure;
+  const result = {platform: 2, mode, session, sourceSha256: await sourceDigest(),
+    started: new Date().toISOString(), verified: false};
+  const stateFile = path.join(directory, 'session.json');
+  const state = {session, pid: process.pid, mode, status: 'waiting', ready: false,
+    started: result.started, updated: result.started, connectionError: null};
+  const updateState = async values => {
+    Object.assign(state, values, {updated: new Date().toISOString()});
+    await save(stateFile, state);
+  };
+  await save(stateFile, state);
+  let native, bridge, lifecycle, released = false, failure;
   try {
     const connected = await listen({host, port, onWaiting() {
       console.log(`Waiting for Switch 2 at ${host}:${port}.`);
-      console.log('In a freshly opened SmileBASIC, enter:');
-      console.log('  LOAD \"TXT:NS2\"');
-      console.log('Accept the prompt.');
+      console.log('In a freshly opened SmileBASIC, load the saved bootstrap and enter:');
       console.log('  RUN\n  REMOVE NSR,&H60000000,&H3FFFFFFF');
       console.log('After the expected Out of memory message, enter:');
       console.log('  ' + command);
-      if (basicArgs === 5) {
-        console.log('If BASIC says Wrong number of arguments, use the older nine-argument form instead:');
-        console.log('  ' + connectCommand(host, 9));
-      }
+      console.log('For the original nine-argument bootstrap, use:');
+      console.log('  ' + connectCommand(host, 9));
       console.log('Run folder: ' + directory);
     }});
     native = new NativeClient(connected.connection, connected.addresses);
     console.log('Connected. Checking the application...');
     result.bootstrap = await qualify(native);
+    if (native.protocol === 1)
+      result.bootstrap.legacyBatch = await native.enableLegacyBatch();
     bridge = await serve(native);
     bridge.keepAwake(result.bootstrap.activity);
     await save(path.join(directory, 'connection.json'), {port: bridge.port,
-      addresses: {...connected.addresses, session: path.basename(directory), target: 'switch2'}});
+      addresses: {...connected.addresses, session, target: 'switch2'}});
     for (const name of ['shared', 'switch2'])
-      await fs.cp(path.join(__dirname, 'engine', name), path.join(directory, name), {recursive: true});
-    if (roFrontend) {
-      const payloadDirectory = path.join(directory, 'switch2/ro/payload');
-      const image = await fs.readFile(process.env.NS2_RO_IMAGE);
-      const manifestPath = path.join(payloadDirectory, 'manifest.json');
-      const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-      manifest.payloadBytes = image.length;
-      manifest.payloadSha256 = crypto.createHash('sha256').update(image).digest('hex');
-      await fs.writeFile(path.join(payloadDirectory, 'main'), image);
-      await save(manifestPath, manifest);
-      result.roImage = {source: process.env.NS2_RO_IMAGE, sha256: manifest.payloadSha256};
-    }
-    engine = await startEngine(directory, dumpDirectory, rpcMode);
-    if (rpcMode) await engine.ready;
-    else checkEngine(await engine.finished);
-    const executionFile = path.join(directory, roFrontend ? 'switch2/ro-frontend-current.json' : 'switch2/fs-execution-current.json');
-    const executionKey = roFrontend ? 'ro' : 'fs';
-    result[executionKey] = JSON.parse(await fs.readFile(executionFile));
-    if (!result[executionKey].verified || !result[executionKey].restored ||
-        (rpcMode ? !result[executionKey].retainedEndpoint?.ready || !result[executionKey].cleanup?.deferred :
-          !result[executionKey].cleanup?.cleanedUp))
-      throw Error('FS execution, restoration, or endpoint state did not verify.');
-    if (dumpFirmware) {
-      result.firmwareDump = JSON.parse(await fs.readFile(path.join(dumpDirectory, 'firmware-dump.json')));
-      if (!result.firmwareDump.complete || result.firmwareDump.entries.length !== result.firmwareDump.inventory.total)
-        throw Error('The system-code dump did not finish.');
-    }
-    result.verified = true;
-    if (rpcMode) {
-      result.rpc = {mode: 'held', state: 'listening', opened: new Date().toISOString()};
-      await save(path.join(directory, 'result.json'), result);
-      console.log((roFrontend ? 'RO frontend verified. ' : '4/4 verified. ') + 'SmileBASIC RPC and FS memory endpoint remain live while this process and the app stay open.');
-      console.log('Run folder: ' + directory);
-      console.log('Check it locally: node rpc.cjs ' + directory + ' status');
-      console.log('Stop with Ctrl-C; do not close SmileBASIC until finished.');
-      const reason = await waitForRpcStop(native.connection, process, engine.finished);
-      result.rpc = {...result.rpc, state: 'closed', reason, closed: new Date().toISOString()};
-      if (reason === 'engine-exited') throw Error('The held FS endpoint exited unexpectedly.');
-      checkEngine(await engine.release());
-      result[executionKey] = JSON.parse(await fs.readFile(executionFile));
-      if (!result[executionKey].cleanup?.cleanedUp) throw Error('Held FS resources did not clean up.');
-      if (reason === 'disconnected') throw Error('Held RPC disconnected; do not replay an uncertain native request.');
+      await fs.cp(path.join(__dirname, 'engine', name),
+        path.join(directory, name), {recursive: true});
+    await updateState({status: 'running', ready: true});
+    if (mode === 'bootstrap-only') {
+      console.log('Bootstrap RPC ready. Stop with Ctrl-C.');
+      const reason = await waitForStop(native);
+      if (reason === 'disconnected')
+        throw Error('Bootstrap RPC disconnected unexpectedly');
+      result.verified = true;
+      result.stoppedBy = reason;
+    } else {
+      lifecycle = await runEngine(directory, {dumpDirectory,
+        repairTagLanguage: mode === 'repair-tags',
+        holdRpc: rpcMode});
+      if (mode === 'repair-tags') {
+        result.pipeline = lifecycle.pipeline;
+        result.repair = lifecycle.result;
+        if (!result.pipeline.verified || !result.repair.verified ||
+            !result.repair.backup?.verified)
+          throw Error('SmileBASIC tag-language repair did not finish verification');
+        result.verified = true;
+      } else {
+        result.fs = lifecycle.result;
+        if (dumpFirmware) result.firmwareDump = await completedFirmwareDump(dumpDirectory);
+        if (lifecycle?.held) {
+          if (!result.fs.verified || !result.fs.restored || !result.fs.retainedEndpoint?.ready ||
+              !result.fs.cleanup?.deferred)
+            throw Error('RO verification or retained RPC setup did not finish.');
+          result.verified = true;
+          result.rpc = {state: 'listening', opened: new Date().toISOString()};
+          await updateState({status: 'rpc-ready'});
+          await save(path.join(directory, 'result.json'), result);
+          console.log((roFrontend ? 'RO frontend verified. ' : 'RPC ready. ') +
+            'SmileBASIC RPC and FS memory endpoint remain live.');
+          console.log('Run folder: ' + directory);
+          console.log('Stop with Ctrl-C; do not close SmileBASIC until cleanup finishes.');
+          const reason = await waitForStop(native);
+          result.rpc = {...result.rpc, state: 'closing', reason};
+          await lifecycle.release(reason);
+          released = true;
+          result.fs = lifecycle.result;
+          if (!result.fs.cleanup?.cleanedUp)
+            throw Error('Held FS resources did not clean up.');
+          result.rpc = {...result.rpc, state: 'closed', closed: new Date().toISOString()};
+          if (reason === 'disconnected')
+            throw Error('Held RPC disconnected before cleanup; restart the console.');
+        } else if (!result.fs.verified || !result.fs.restored || !result.fs.cleanup?.cleanedUp) {
+          throw Error('Exploit execution, restoration, or cleanup did not finish.');
+        }
+        result.verified = true;
+      }
     }
   } catch (error) {
-    if (error.message === 'The FS endpoint exited before the held session was ready.') {
-      try {
-        const pipeline = JSON.parse(await fs.readFile(path.join(directory, 'switch2/pipeline.json')));
-        if (pipeline.error) error = Error(pipeline.error.split('\n')[0]);
-      } catch { /* The run log remains available if no pipeline report exists. */ }
-    }
-    result.error = error.message; failure = error;
+    result.error = error.message;
+    failure = error;
+    state.connectionError = native?.connection.error?.message || error.message;
   }
   finally {
-    if (engine && rpcMode) {
-      try {checkEngine(await engine.release());}
-      catch (error) {(result.cleanupErrors ||= []).push({name: 'FS endpoint', error: error.message}); failure ||= error;}
+    if (lifecycle?.held && !released) {
+      try {await lifecycle.release('runner cleanup'); released = true;}
+      catch (error) {(result.cleanupErrors ||= []).push({name: 'held FS endpoint', error: error.message}); failure ||= error;}
     }
     for (const [name, close] of [['bridge', () => bridge?.close()], ['connection', () => native?.stop()]]) {
       try {await close();}
@@ -279,15 +316,26 @@ async function main(args = process.argv.slice(2)) {
     }
     result.completed = new Date().toISOString();
     await save(path.join(directory, 'result.json'), result);
+    await updateState({status: 'stopped', ready: false,
+      connectionError: state.connectionError});
   }
   if (failure) throw Error(failure.message + '\nDetails: ' + directory);
-  console.log(roFrontend ? 'RO frontend experiment finished.' : 'FS execution verified. Original instructions restored and scratch cleaned up.');
+  if (mode === 'firmware-dump')
+    console.log('Firmware dump verified. Original instructions restored and scratch cleaned up.');
+  else if (mode === 'repair-tags') {
+    console.log('SmileBASIC tag-language state repaired and verified.');
+    console.log('Original config.dat backup: ' + result.repair.backup.file);
+  }
+  else if (mode === 'exploit') console.log(result.rpc ?
+    'RPC closed and FS resources released.' :
+    'Exploit verified and FS resources released.');
   if (dumpFirmware) console.log('System-program CodeFS dump: ' +
     path.join(dumpDirectory, 'firmware-dump.json'));
-  console.log('Restart the console when finished.');
+  if (mode === 'exploit' || mode === 'firmware-dump')
+    console.log('Restart the console when finished.');
   return result;
 }
 
-module.exports = {main, addresses, chooseHost, connectCommand, sourceDigest, prepareDumpDirectory,
-  startEngine, checkEngine, waitForRpcStop};
-if (require.main === module) main().catch(error => {console.error(error.message); process.exitCode = 1;});
+module.exports = {main, prepareDumpDirectory};
+if (require.main === module)
+  main().catch(error => {console.error(error.message); process.exitCode = 1;});

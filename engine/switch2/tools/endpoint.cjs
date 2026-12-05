@@ -1,8 +1,9 @@
 const net = require('node:net');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
+const accounting = require('../../shared/accounting.cjs');
 
-function requestOnce(socketPath, command, timeoutMs = 300000) {
+function requestOnce(socketPath, command, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     let input = '';
@@ -25,6 +26,7 @@ function requestOnce(socketPath, command, timeoutMs = 300000) {
 }
 
 async function request(socketPath, command, timeoutMs = 60000) {
+  accounting.controller(command);
   const deadline = Date.now() + 3000;
   for (;;) {
     try {return await requestOnce(socketPath, command, timeoutMs);}

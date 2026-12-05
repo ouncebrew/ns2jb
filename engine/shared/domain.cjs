@@ -15,16 +15,7 @@ function dataStart(bytes) {
   return (at + 15) & ~15;
 }
 
-function checkId(id) {
-  if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw Error('Invalid domain object ID');
-}
-
-function checkContext(context) {
-  if (!Number.isInteger(context) || context < 0 || context > 0xffffffff) throw Error('Invalid context');
-}
-
 function control(command, input = Buffer.alloc(0), context = 0) {
-  checkContext(context);
   const bytes = ipc.packet(command, input);
   bytes.writeUInt32LE(context ? 7 : 5);
   const at = dataStart(bytes);
@@ -34,12 +25,11 @@ function control(command, input = Buffer.alloc(0), context = 0) {
 }
 
 function domain(objectId, command, input = Buffer.alloc(0), options = {}) {
-  checkId(objectId);
   const {context = 0, ...buffers} = options;
-  checkContext(context);
   const bytes = ipc.packet(command, input, buffers);
   const at = dataStart(bytes);
-  if (at + 32 + input.length > bytes.length) throw Error('Domain request is too large');
+  if (at + 32 + input.length > bytes.length)
+    throw Error('Domain request payload exceeds one request page');
   bytes.copy(bytes, at + 16, at, at + 16 + input.length);
   bytes.fill(0, at, at + 16);
   bytes[at] = 1;
@@ -53,8 +43,6 @@ function domain(objectId, command, input = Buffer.alloc(0), options = {}) {
 }
 
 function closeObject(objectId, context = 0) {
-  checkId(objectId);
-  checkContext(context);
   const bytes = Buffer.alloc(256);
   bytes.writeUInt32LE(context ? 6 : 4);
   bytes.writeUInt32LE(8, 4);

@@ -1,5 +1,4 @@
 {
-  "sha256": "8cd7677c2382997e3b6052564b206f6c576e376acb209986867f0e8ae3e37ae4",
   "functions": {
     "create": {
       "offset": 1255648,
@@ -21,6 +20,106 @@
       "offset": 5998196,
       "bytes": "135040a9155841a9176042a9196843a91b7044a91d7845a9023440f95f0000910824476d0a2c486d0c34496d0e3c4a6de00301aa410000b5200080d2c0031fd6"
     },
+    "normalizeStatus": {
+      "offset": 1266608,
+      "bytes": "1f000071e0079f1ac0035fd6"
+    },
+    "equal64": {
+      "offset": 1263824,
+      "bytes": "1f0001ebe0179f1ac0035fd6"
+    },
+    "and32": {
+      "offset": 5997228,
+      "bytes": "0000010ac0035fd6"
+    },
+    "decrement64": {
+      "offset": 20488,
+      "bytes": "000400d1c0035fd6"
+    },
+    "subtract8": {
+      "offset": 586300,
+      "bytes": "002000d1c0035fd6"
+    },
+    "scaleBool8": {
+      "offset": 4367204,
+      "bytes": "20f07dd3c0035fd6"
+    },
+    "identity64": {
+      "offset": 74784,
+      "bytes": "c0035fd6"
+    },
+    "identityArgument2": {
+      "offset": 334692,
+      "bytes": "e00302aac0035fd6"
+    },
+    "load64": {
+      "offset": 514304,
+      "bytes": "000040f9c0035fd6"
+    },
+    "load32": {
+      "offset": 80672,
+      "bytes": "000040b9c0035fd6"
+    },
+    "store64": {
+      "offset": 514296,
+      "bytes": "010000f9c0035fd6"
+    },
+    "store32": {
+      "offset": 296272,
+      "bytes": "010000b9c0035fd6"
+    },
+    "memoryEqualValue64": {
+      "offset": 513528,
+      "bytes": "080040f91f0101ebe0179f1ac0035fd6"
+    },
+    "memoryEqual64": {
+      "offset": 1907232,
+      "bytes": "080040f9290040f91f0109ebe0179f1ac0035fd6"
+    },
+    "memoryNonzero64": {
+      "offset": 557440,
+      "bytes": "080040f91f0100f1e0079f1ac0035fd6"
+    },
+    "memoryZero64": {
+      "offset": 3098080,
+      "bytes": "080040f91f0100f1e0179f1ac0035fd6"
+    },
+    "memoryNonzero32": {
+      "offset": 3086796,
+      "bytes": "080040b91f010071e0079f1ac0035fd6"
+    },
+    "memoryZero32": {
+      "offset": 5866756,
+      "bytes": "080040b91f010071e0179f1ac0035fd6"
+    },
+    "memoryLessThan64": {
+      "offset": 3681920,
+      "bytes": "080040f9290040f91f0109ebe0279f1ac0035fd6"
+    },
+    "incrementMemory64": {
+      "offset": 1114652,
+      "bytes": "080040f908050091080000f9c0035fd6"
+    },
+    "addMemory64": {
+      "offset": 3514212,
+      "bytes": "080040f90801018b080000f9c0035fd6"
+    },
+    "decrementMemory64": {
+      "offset": 3514348,
+      "bytes": "080040f92900028b2801088b080500d1080000f9c0035fd6"
+    },
+    "send": {
+      "offset": 1410140,
+      "bytes": "410400d4c0035fd6"
+    },
+    "fillStride32Loop": {
+      "offset": 5605316,
+      "bytes": "e00316aa60023fd6a8835ff8d602148b080500911f0115eba8831ff823ffff54f44f45a9f65744a9fd7b43a9ff830191c0035fd6"
+    },
+    "memcpy": {
+      "offset": 5795760,
+      "bytes": "e80301cb090940923f0102eb22040054a90700b4ea0301aaeb0300aaa8091037280a0837680000364801403968010039420009cb0800098b2100098b1f0940f2800600545f8000f1630200548a2e0090090540924aa93d918b0000104c6969386b090c8b60011fd6290040f9424000d12a2c4129214000915f3c00f1090100f90a2d01290841009108ffff5402000014e80300aa420800b462002037020218373c000014290040392a1040f82b9040b82cd0407809010039293c4039214000910a1100f80a4100910b9100b80cd10078093d0039e8030aaac20518362928c1280929812882051036294440b8094500b84205083629244078092500780205003628000014e80300aa1f0940f2c1f9ff545f8000f143010054292840a9428000d12b3041a9218000915f7c00f1092900a90b3101a90881009108ffff54c2012037020218375f0840f24102005414000014ea0301aaeb0300aa4c4540b86c4500b828f60f364c2540786c250078e8f50737b0ffff172928c1a8092981a842fe1f36298440f8098500f85f0840f280000054c2fa173702fb0f3742000037c0035fd6"
+    },
     "loadTable": {
       "offset": 310672,
       "bytes": "a80240f90041348bf44f42a9f50b40f9fd7bc3a8c0035fd6"
@@ -36,6 +135,14 @@
     "saveResult64": {
       "offset": 1621008,
       "bytes": "600200f9f30b40f9fd7bc2a8c0035fd6"
+    },
+    "discardResult64": {
+      "offset": 1621012,
+      "bytes": "f30b40f9fd7bc2a8c0035fd6"
+    },
+    "callX19": {
+      "offset": 78252,
+      "bytes": "60023fd6f44f44a9f51b40f9fd7b42a9ff430191c0035fd6"
     },
     "tryWait": {
       "offset": 1217808,

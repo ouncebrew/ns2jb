@@ -144,7 +144,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, stopChildren);
 
 async function main() {
   const env = {...process.env,
-    NS2_BASIC_ARITY: process.env.NS2_BASIC_ARITY || '9',
     NS2_RO_IMAGE: roImage};
   acquisition = spawn(process.execPath, [runScript, '--rpc', ...(host ? [host] : [])],
     {stdio: ['inherit', 'pipe', 'inherit'], env});

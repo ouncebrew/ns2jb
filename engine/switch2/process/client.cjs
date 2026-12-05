@@ -11,27 +11,22 @@ class Client {
   async save() {
     await fs.writeFile(this.file, JSON.stringify(this.record, null, 2) + '\n', {mode: 0o600});
   }
-  async worker(request, timeoutMs = 4000) {
-    check(!this.pending, 'A native request remains pending');
-    check(Number.isInteger(timeoutMs) && timeoutMs >= 100 && timeoutMs <= 30000, 'Invalid worker deadline');
-    this.pending = true;
-    await this.memory.request({command: 'root-native-worker-prepare', ...request});
-    await this.memory.request({command: 'root-native-worker-release'});
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      const state = await this.memory.request({command: 'root-native-worker-state'});
-      if (state.finished) {
-        const reply = await this.memory.request({command: 'root-native-worker-join'});
-        this.pending = false;
-        return request.candidates ? reply.responses : reply.responses[0];
-      }
-      check(Date.now() < deadline, 'Native worker is pending; preserve evidence and recover before further IPC');
-      await new Promise(resolve => setTimeout(resolve, 25));
+  async direct(request) {
+    this.pending = {command: request.command, started: new Date().toISOString()};
+    try {
+      const reply = await this.memory.request(request);
+      this.pending = null;
+      return reply;
+    } catch (error) {
+      this.record.pending = this.pending;
+      await this.save();
+      throw error;
     }
   }
-  async open() {
-    this.memory = await connect();
-    const execution = await read(path.join(__dirname, '../ro/current-execution.json'));
+  async open(memory = null, execution = null) {
+    this.memory = memory || await connect();
+    execution ||= this.memory.artifacts?.execution ||
+      await read(path.join(__dirname, '../ro/current-execution.json'));
     check(execution.verified && execution.session === this.memory.info.session && execution.report === this.memory.reportFile,
       'The current boot needs a verified RO process');
     this.pid = execution.pid;
@@ -40,13 +35,14 @@ class Client {
     this.file = path.join(__dirname, execution.session + '-process-probe-' + Date.now() + '.json');
     await this.save();
     const state = await this.memory.request({command: 'root-native-info'});
-    check(!state.worker || state.worker.joined, 'Another native worker is active');
     const sm = state.services.find(s => s.name === 'pm:shell')?.sm;
     check(sm, 'The borrowed initialized FS SM client is missing');
-    this.record.lookup = await this.worker({kind: 'sm-get', handle: sm, name: 'ro:dmnt'});
+    this.record.lookup = await this.memory.request({command: 'root-native-sm-service',
+      handle: sm, name: 'ro:dmnt'});
     await this.save();
-    check(!this.record.lookup.transport && !this.record.lookup.result, 'RO service lookup failed');
-    this.handle = this.record.lookup.handle;
+    check(!this.record.lookup.transport && !this.record.lookup.result &&
+      this.record.lookup.moves?.length === 1, 'RO service lookup failed');
+    this.handle = this.record.lookup.moves[0];
     return this;
   }
   async fsProcess() {
@@ -58,19 +54,20 @@ class Client {
   async service(name) {
     const state = await this.memory.request({command: 'root-native-info'});
     const sm = state.services.find(s => s.name === 'pm:shell')?.sm;
-    const reply = await this.worker({kind: 'sm-get', handle: sm, name});
-    (this.record.services ||= []).push({name, reply}); await this.save();
-    check(!reply.transport && !reply.result && reply.handle, 'Service lookup failed: ' + name);
-    return reply.handle;
+    const reply = await this.memory.request({command: 'root-native-sm-service', handle: sm, name});
+    check(!reply.transport && !reply.result && reply.moves?.length === 1,
+      'Service lookup failed: ' + name);
+    const handle = reply.moves[0];
+    (this.record.services ||= []).push({name, handle, reply}); await this.save();
+    return handle;
   }
   async request(id, handle, values) {
-    check(values.length === (id === 0x524f0014 ? 8 : 4), 'The process command has an incorrect input size');
     const input = Buffer.alloc(values.length * 8);
     values.forEach((value, i) => input.writeBigUInt64LE(BigInt(value), 8 * i));
     const call = {id, handle, input: values.map(String), started: new Date().toISOString()};
     this.record.calls.push(call); await this.save();
-    call.reply = await this.worker({kind: 'ro-process', handle: this.handle, processHandle: handle,
-      id, hex: input.toString('hex')});
+    call.reply = await this.direct({command: 'root-native-process-request',
+      handle: this.handle, processHandle: handle, id, hex: input.toString('hex')});
     call.finished = new Date().toISOString(); await this.save();
     check(!call.reply.transport && call.reply.kernelPid === this.pid, 'Reply did not come from the verified RO kernel PID');
     const data = Buffer.from(call.reply.data, 'hex');
@@ -102,17 +99,20 @@ class Client {
     return {result: reply.result};
   }
   async patch(handle, pid, address, expected, replacement) {
-    check(expected.length === 16 && replacement.length === 16, 'An instruction patch must contain exactly 16 bytes');
-    const reply = await this.request(0x524f0014, handle, [pid, address, 16, 0, ...words(expected), ...words(replacement)]);
+    check(expected.length === 16 && replacement.length === 16,
+      'An instruction patch must contain exactly 16 bytes');
+    const reply = await this.request(0x524f0014, handle,
+      [pid, address, 16, 0, ...words(expected), ...words(replacement)]);
     const v = reply.values;
     return {result: reply.result, mapResult: Number(v[4]), permissions: Number(v[5] & 0xffffffffn),
       attributes: Number(v[5] >> 32n), expectedMatched: v[6] === 1n,
       readbackMatched: v[7] === 1n, unmapResult: Number(v[8]), local: v[9].toString()};
   }
   async close() {
-    if (this.pending) { this.record.pending = true; await this.save(); return; }
-    for (const handle of [this.record.fsCopy?.handle, this.handle,
-      ...(this.record.services || []).map(s => s.reply.handle)].filter(Boolean))
+    if (this.pending) { this.record.pending = this.pending; await this.save(); return; }
+    for (const handle of [this.record.fsCopy?.closed ? null : this.record.fsCopy?.handle,
+      this.handle,
+      ...(this.record.services || []).map(s => s.handle)].filter(Boolean))
       await this.memory.request({command: 'root-native-close-handle', handle});
     this.record.closed = new Date().toISOString(); await this.save();
   }

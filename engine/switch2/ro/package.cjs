@@ -2,7 +2,7 @@
 // its entries as root-relative CodeFS files; no files are extracted to /tmp.
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
-const {pathRequest} = require('./files.cjs');
+const {pathRequest} = require('./file-common.cjs');
 const filesystem = require('../app/filesystem.cjs');
 
 const check = (condition, message) => { if (!condition) throw Error(message); };
@@ -198,7 +198,7 @@ async function dispatch(context, request, state, domain) {
   if (request.command === 'root-native-package-open') {
     const result = await openPackage(context, domain, root, kind);
     if (!result.result) {
-      (state.packages ||= []).push({kind, ...result});
+      require('./activity.cjs').count(state, 'package-open');
       if (request.selectDonor) {
         const previous = state.donor;
         state.donor = {handle: result.handle, root: result.root, mount: 'package',

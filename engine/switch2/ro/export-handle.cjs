@@ -6,10 +6,9 @@ const u32 = value => { const b = Buffer.alloc(4); b.writeUInt32LE(value); return
 
 async function exportHandle(memory, handle, label) {
   // IPC resolves this pseudo-handle in FS, producing a real FS process handle.
-  check(Number.isInteger(handle) && handle > 0 && (handle < 0x80000000 || handle === 0xffff8001),
-    'Expected an existing FS handle or its current-process pseudo-handle');
   const file = runPath('switch2', 'ro', memory.info.session + '-notifier-proof.json');
-  const notifier = JSON.parse(await fs.readFile(file));
+  const notifier = memory.artifacts?.notifier ||
+    JSON.parse(await fs.readFile(file));
   check(notifier.session === memory.info.session && notifier.report === memory.reportFile &&
     notifier.identityVerified, 'Notifier proof is from another endpoint');
   check(await memory.pointer(notifier.E + 8) === notifier.B, 'Notifier backend changed');

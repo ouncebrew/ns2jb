@@ -10,4 +10,4 @@ function runPath(...parts) {
   return path.join(runDirectory, ...parts);
 }
 
-module.exports = {runDirectory, runPath};
+module.exports = {runPath};

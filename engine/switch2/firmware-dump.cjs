@@ -1,10 +1,12 @@
 // Optional, read-only CodeFS capture after the verified FS demo and before
-// the upstream runner retires its SmileBASIC-backed RPC. No raw NAND access.
+// the runner retires its SmileBASIC-backed RPC. No raw NAND access.
 const fs = require('node:fs/promises');
 const {createReadStream} = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {connect} = require('./tools/fs-memory.cjs');
+const {writeFileAtomic} = require('../shared/atomic-write.cjs');
+const {captureBytes} = require('./memory/capture-bytes.cjs');
 
 const check = (ok, message) => {if (!ok) throw Error(message);};
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -12,9 +14,7 @@ const read = file => fs.readFile(file, 'utf8').then(JSON.parse);
 const MISSING_CODE_FS = 1032;
 
 async function save(file, value) {
-  const temporary = file + '.' + process.pid + '.pending';
-  await fs.writeFile(temporary, JSON.stringify(value, null, 2) + '\n', {flag: 'wx', mode: 0o600});
-  await fs.rename(temporary, file);
+  await writeFileAtomic(file, JSON.stringify(value, null, 2) + '\n');
 }
 
 async function verifyCapture(entry) {
@@ -33,19 +33,28 @@ async function verifyCapture(entry) {
   return {name: entry.name, file: entry.file, size: entry.size, sha256: entry.sha256};
 }
 
-async function main(fsProofFile) {
-  check(typeof fsProofFile === 'string', 'A verified FS execution proof file is required');
+async function main(fsProofInput, memory = null, executionInput = null) {
+  const fsProofFile = typeof fsProofInput === 'string' ?
+    fsProofInput : fsProofInput?.file;
+  check(typeof fsProofFile === 'string', 'A verified FS execution proof is required');
   const dumpDirectory = process.env.NS2_FIRMWARE_DUMP_DIR;
+  const names = process.env.NS2_FIRMWARE_NPDM_ONLY === '1' ? ['main.npdm'] : ['main.npdm', 'main'];
+  const selectedTitles = new Set((process.env.NS2_FIRMWARE_PROGRAM_IDS || '')
+    .split(',').map(value => value.trim().toLowerCase()).filter(Boolean)
+    .map(value => '0x' + BigInt(value).toString(16).padStart(16, '0')));
   check(dumpDirectory && path.isAbsolute(dumpDirectory), 'A dedicated firmware dump directory is required');
-  const memory = await connect(), session = memory.info.session;
+  memory ||= await connect();
+  const session = memory.info.session;
   const proof = await read(fsProofFile);
   check(proof.session === session && proof.report === memory.reportFile && proof.verified &&
     proof.trials?.length === 2 && proof.trials.every(row => row.verified && row.restored),
   'FS code has not been verified and restored in this run');
-  const execution = await read(path.join(__dirname, 'ro/current-execution.json'));
+  const execution = executionInput || memory.artifacts?.execution ||
+    await read(path.join(__dirname, 'ro/current-execution.json'));
   check(execution.session === session && execution.report === memory.reportFile && execution.verified,
     'The RO process identity is not verified for this run');
-  const loader = await read(path.join(__dirname, 'ro', session + '-loader-root-copy.json'));
+  const loader = memory.artifacts?.loader ||
+    await read(path.join(__dirname, 'ro', session + '-loader-root-copy.json'));
   check(loader.session === session && loader.report === memory.reportFile && loader.verified &&
     loader.restored && loader.copy?.handle, 'The retained CodeFS root is not verified');
   const initial = await memory.request({command: 'root-native-info'});
@@ -56,7 +65,9 @@ async function main(fsProofFile) {
 
   const journalFile = path.join(dumpDirectory, 'firmware-dump.json');
   const journal = {session, report: memory.reportFile, fsProofFile,
-    scope: 'installed full system-program CodeFS main and main.npdm only',
+    scope: names.length === 1 ? 'installed full system-program CodeFS main.npdm only' :
+      'installed full system-program CodeFS main and main.npdm only',
+    filesRequested: names,
     started: new Date().toISOString(), entries: []};
   await fs.writeFile(journalFile, JSON.stringify(journal, null, 2) + '\n', {flag: 'wx', mode: 0o600});
   const lookup = await memory.request({command: 'root-native-sm-service', handle: sm, name: 'ncm'});
@@ -65,7 +76,7 @@ async function main(fsProofFile) {
   const ncmHandle = lookup.moves[0];
   const inventory = await memory.request({command: 'root-native-ncm-list-system', handle: ncmHandle,
     dumpOutput: true});
-  const raw = await fs.readFile(inventory.rawFile);
+  const raw = captureBytes(inventory) || await fs.readFile(inventory.rawFile);
   check(raw.length === 1024 * 16 && hash(raw) === inventory.sha256 && inventory.complete &&
     inventory.total === inventory.written && inventory.keys.length === inventory.total &&
     inventory.keys.length > 0, 'NCM inventory is truncated, empty, or failed local verification');
@@ -77,6 +88,10 @@ async function main(fsProofFile) {
 
   for (const key of inventory.keys) {
     const title = key.id;
+    if (selectedTitles.size && !selectedTitles.has(title)) {
+      journal.entries.push({title, version: key.version, status: 'not-selected'});
+      continue;
+    }
     const code = await memory.request({command: 'root-native-code-open',
       handle: loader.copy.handle, title, storage: 3, attributes: 1, fresh: true, dumpOutput: true});
     if (code.result) {
@@ -91,10 +106,11 @@ async function main(fsProofFile) {
     check(code.handle && code.title === BigInt(title).toString() &&
       code.directory === path.join(dumpDirectory, title.slice(2)),
     'CodeFS handle or destination differs from the requested title');
-    const info = await fs.readFile(code.codeInfo.file);
+    const info = captureBytes(code.codeInfo) ||
+      await fs.readFile(code.codeInfo.file);
     check(hash(info) === code.codeInfo.sha256, 'CodeFS metadata disk readback differs');
     const files = [], absentFiles = [];
-    for (const name of ['main.npdm', 'main']) {
+    for (const name of names) {
       let captured = code.files?.findLast(item => item.name === name && item.captured === item.size);
       if (!captured) {
         try {captured = await memory.request({command: 'root-native-file-capture', handle: code.handle, name});}
@@ -121,6 +137,7 @@ async function main(fsProofFile) {
   journal.completed = new Date().toISOString();
   journal.complete = true;
   journal.counts = {listed: journal.inventory.total,
+    selected: journal.entries.filter(item => item.status !== 'not-selected').length,
     captured: journal.entries.filter(item => item.status === 'captured').length,
     unavailable: journal.entries.filter(item => item.status === 'codefs-unavailable').length,
     withoutFiles: journal.entries.filter(item => item.status === 'no-code-files').length};
@@ -129,4 +146,4 @@ async function main(fsProofFile) {
   return {file: journalFile, ...journal.counts, complete: true};
 }
 
-module.exports = {main, verifyCapture};
+module.exports = {main};
