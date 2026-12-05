@@ -1569,9 +1569,11 @@ test('firmware dumps use a dedicated directory and clear only marked prior dumps
   assert.equal(fs.existsSync(path.join(root, 'old-capture')), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, '.ns2jb-firmware-dump.json'))).kind,
     'ns2jb-system-code-dump');
-  fs.rmSync(root, {recursive: true});
-  fs.symlinkSync(base, root);
-  await assert.rejects(prepareDumpDirectory(root), /symlink/);
+  if (process.platform !== 'win32') {
+    fs.rmSync(root, {recursive: true});
+    fs.symlinkSync(base, root);
+    await assert.rejects(prepareDumpDirectory(root), /symlink/);
+  }
 });
 
 test('tag-language repair changes exactly the saved language byte', () => {
