@@ -1595,7 +1595,7 @@ test('tag-language repair changes exactly the saved language byte', () => {
 });
 
 test('release and test code has only local or Node dependencies, all present in the package', () => {
-  const root = __dirname, files = ['run.cjs', 'rpc.cjs', 'dump-firmware.cjs'];
+  const root = __dirname, files = ['run.cjs', 'rpc.cjs'];
 
   function walk(folder) {
     for (const item of fs.readdirSync(path.join(root, folder), {withFileTypes: true})) {

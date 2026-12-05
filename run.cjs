@@ -95,7 +95,7 @@ function connectCommand(host, basicArgs = 5) {
 }
 
 async function sourceDigest() {
-  const names = ['run.cjs', 'rpc.cjs', 'dump-firmware.cjs', 'bootstrap.bas'];
+  const names = ['run.cjs', 'rpc.cjs', 'bootstrap.bas'];
   async function walk(folder) {
     for (const entry of await fs.readdir(path.join(__dirname, folder), {withFileTypes: true})) {
       const name = folder + '/' + entry.name;
