@@ -11,6 +11,7 @@ Piracy is not supported.
 NS2JB has a GUI now!
 
 ## Load kaiHEN改変
+Use the GUI or follow the manual steps
 
 Note: You need an SD card plugged in for kaiHEN改変, either formatted FAT32 or EXFAT.
 Both regular microSD cards (press home on the popup to ignore it) and microSD Express cards work, but SD Express cards are reccomended due to the lack of nags and superior transfer speeds
