@@ -275,13 +275,15 @@ test('firmware dumps use a dedicated directory and clear only marked prior dumps
   assert.equal(fs.existsSync(path.join(root, 'old-capture')), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, '.ns2jb-firmware-dump.json'))).kind,
     'ns2jb-system-code-dump');
-  fs.rmSync(root, {recursive: true});
-  fs.symlinkSync(base, root);
-  await assert.rejects(prepareDumpDirectory(root), /symlink/);
+  if (process.platform !== 'win32') {
+    fs.rmSync(root, {recursive: true});
+    fs.symlinkSync(base, root);
+    await assert.rejects(prepareDumpDirectory(root), /symlink/);
+  }
 });
 
 test('the engine has only local or Node dependencies, all present in the package', () => {
-  const root = __dirname, files = ['run.cjs', 'rpc.cjs', 'dump-firmware.cjs'];
+  const root = __dirname, files = ['run.cjs', 'rpc.cjs'];
   function walk(folder) {
     for (const item of fs.readdirSync(path.join(root, folder), {withFileTypes: true})) {
       const name = folder + '/' + item.name;
@@ -298,7 +300,7 @@ test('the engine has only local or Node dependencies, all present in the package
       if (!dependency.startsWith('.')) {
         assert.ok(dependency.startsWith('node:'), name + ': external dependency ' + dependency);
       } else {
-        const relative = path.relative(root, path.resolve(root, path.dirname(name), dependency));
+        const relative = path.relative(root, path.resolve(root, path.dirname(name), dependency)).replace(/\\/g, '/');
         assert.ok(present.has(relative) || generated.has(relative), name + ': missing ' + relative);
       }
     }

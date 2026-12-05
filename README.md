@@ -7,6 +7,9 @@ Piracy is not supported.
 
 # THERE HAVE BEEN REPORTS OF **BRICKS**. THUS, WHENEVER REBOOTING/POWERING OFF YOUR CONSOLE, ALWAYS HARD REBOOT, INCLUDING BETWEEN ATTEMPTS. DO NOT CLOSE THE GAME AFTER A FAILED ATTEMPT, HARD REBOOT BY HOLDING POWER FOR 12S
 
+## GUI
+NS2JB has a GUI now!
+
 ## Load kaiHEN改変
 
 Note: You need an SD card plugged in for kaiHEN改変, either formatted FAT32 or EXFAT.
@@ -140,6 +143,24 @@ once per application process. Restart the console if the UI or process cannot
 be closed normally, or if an already loaded HEN must be replaced. Logs and
 temporary memory captures stay in `runs`; they are not part of the
 distributable.
+
+## GUI
+
+A native window GUI is included (`gui.py`, wxPython). It drives the same Node.js
+backend (`run.cjs` / `hen.cjs`) and shows live logs, SmileBASIC commands, and
+the held RPC client.
+
+Requirements: Python 3 with `wxPython` (`pip install wxPython`) and Node.js 22+.
+
+Launch (no console window):
+
+```sh
+pythonw gui.pyw
+```
+
+or double-click `start-gui.bat` on Windows. Optional: `--arity 9` (default 5).
+The GUI lets you pick the PC LAN IP, select the kaiHEN package directory, and
+send RPC commands.
 
 ## Code
 

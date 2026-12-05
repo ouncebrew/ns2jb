@@ -73,7 +73,7 @@ function connectCommand(host, basicArgs = 5) {
 }
 
 async function sourceDigest() {
-  const names = ['run.cjs', 'rpc.cjs', 'dump-firmware.cjs', 'bootstrap.bas'];
+  const names = ['run.cjs', 'rpc.cjs', 'bootstrap.bas'];
   async function walk(folder) {
     for (const entry of await fs.readdir(path.join(__dirname, folder), {withFileTypes: true})) {
       const name = folder + '/' + entry.name;
@@ -196,7 +196,9 @@ async function main(args = process.argv.slice(2)) {
   try {
     const connected = await listen({host, port, onWaiting() {
       console.log(`Waiting for Switch 2 at ${host}:${port}.`);
-      console.log('In a freshly opened SmileBASIC, load the saved bootstrap and enter:');
+      console.log('In a freshly opened SmileBASIC, enter:');
+      console.log('  LOAD \"TXT:NS2\"');
+      console.log('Accept the prompt.');
       console.log('  RUN\n  REMOVE NSR,&H60000000,&H3FFFFFFF');
       console.log('After the expected Out of memory message, enter:');
       console.log('  ' + command);
