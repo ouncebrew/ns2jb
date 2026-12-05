@@ -1,10 +1,19 @@
-# Switch 2 FS demo
+# ns2jb
+
+A semi-untethered jailbreak for the Switch 2.
+Piracy is not supported.
+
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+# THERE HAVE BEEN REPORTS OF **BRICKS**. THUS, WHENEVER REBOOTING/POWERING OFF YOUR CONSOLE, ALWAYS HARD REBOOT, INCLUDING BETWEEN ATTEMPTS. DO NOT CLOSE THE GAME AFTER A FAILED ATTEMPT, HARD REBOOT BY HOLDING POWER FOR 12S
 
 ## Load kaiHEN改変
 
 Note: You need an SD card plugged in for kaiHEN改変, either formatted FAT32 or EXFAT.
 
 You are not required to move any files to your SD card.
+
+If you are using Windows, WSL is required
 
 1. Download a release from [kaiHEN](https://github.com/ouncebrew/kaihen) and
    unzip it on your computer. Pass `--dir` the extracted directory that
@@ -34,9 +43,8 @@ You are not required to move any files to your SD card.
    open hbmenu. If a game policy was already saved, hbmenu may open on the
    first R-held launch.
 
-You need **SmileBASIC 4.4.9 (and now the demo version works as well!)**, **system software 23.0.1**, **Node.js 22+** on
-macOS or Linux, and over **20 MiB free** in the SmileBASIC save. The computer and
-console must be on the same reachable network. Ethernet has the most recorded
+You need **SmileBASIC 4.4.9 (or the unpatched 4.4.6 demo)***, **system software 23.0.1 (23.0.0 also works)**, **Node.js 22+**, **WSL if using Windows** and **No Ultranag**, alongside 20MB of free space in your smilebasic save
+The computer and console must be on the same reachable network. Ethernet has the most recorded
 successful runs; acquisition has also been tested over Wi-Fi.
 
 Notes:
@@ -133,85 +141,6 @@ once per application process. Restart the console if the UI or process cannot
 be closed normally, or if an already loaded HEN must be replaced. Logs and
 temporary memory captures stay in `runs`; they are not part of the
 distributable.
-
-## Optional system-code dump
-
-To capture installed system-program code from your own console, use this
-command **instead of** `node run.cjs` for a fresh attempt:
-
-```sh
-node dump-firmware.cjs [computer-IP]
-```
-
-Follow the same SmileBASIC steps above. The command first completes the normal
-4/4 exploit and verifies that the temporary FS instruction changes were
-restored. Before the runner closes its RPC, it asks NCM for the installed,
-full system-program IDs and reads each accessible CodeFS `main.npdm` and `main`
-file. If the dump completes, it then performs the normal exploit cleanup. You
-do not need to race to start a second command after 4/4; the ordinary `run.cjs`
-closes its RPC at the end. `node run.cjs --dump-firmware [computer-IP]` is
-equivalent. You can combine `--dump-firmware --rpc` to hold the RPC after the
-dump finishes.
-
-The output is in the repo-root `dumps/` directory. Open
-`dumps/firmware-dump.json` for the title inventory, per-file SHA-256 hashes,
-and entries whose CodeFS was unavailable. Captured files are in
-`dumps/<title-id>/` directories, alongside `dumps/ncm-system-programs.bin`.
-Starting another firmware-dump run clears the previous `dumps/` contents;
-ordinary `run.cjs` runs do not touch them. An unrecognized nonempty `dumps/`
-directory is never cleared automatically. Copy any partial or completed dump
-you want to keep before starting another dump run. Run logs remain in `runs/`.
-
-At startup, the runner checks the roots of SmileBASIC's inspected `save` and
-`tmp` mounts and deletes every file or directory whose name starts with
-`NS2_GAP`. Directories are deleted recursively. This no longer depends on
-previous run reports or checks the entry's contents, so do not keep personal
-files with that prefix on either mount. Other names and mounts are untouched;
-the runner does not wipe all of `tmp`.
-
-The metadata probe now selects a 16 KiB or 4 KiB window from the observed
-allocator link, and the later layout check validates the captured SDK page
-while discovering the domain vtable independently. These paths matched saved
-hardware captures from both observed layouts.
-
-Physically tested on October 21, 2026: both FS instruction challenges,
-restoration, and cleanup passed. Acquisition is timing-sensitive: the test
-passed on the third fresh boot. The first two attempts stopped at validation
-checks and cleaned up.
-
-## What this fork improves
-
-This fork aims to make the exploit work across the two Switch 2 memory layouts
-we observed before and after installing the microSD Express support update. The
-original could get through the initial exploit, then fail while starting its
-native helper; this fork adapts to either observed layout.
-
-Supports demo version.
-
-To check for the microSD Express support update, open **System Settings →
-Support/Health & Safety** and look at item 3. On our test console it showed
-**(B)** after the update. If yours shows **(B)**, use this fork: the original
-fixed-layout version may fail on the layout we observed after the update. This
-fork also supports the layout we observed before the update, so you can use it
-even if item 3 does not show **(B)**.
-
-It also reduces some avoidable failures: it spends less time searching memory,
-gives timing-sensitive steps more bounded chances to succeed, accepts a valid
-memory pattern the original rejected, and handles leftover temporary files
-from interrupted runs. A free-space check that could reject exactly enough
-space is fixed, and failures produce more useful diagnostics.
-
-These changes improve compatibility and recovery, but the exploit is still
-timing-sensitive. They are not a guarantee that every attempt—or every
-console—will succeed.
-
-The host now waits up to 3 minutes of inactivity for a native-bridge request
-and up to 2 minutes for each console response after pairing. The initial
-console greeting still has a 10-second limit. These longer waits can avoid
-aborting a slow request that would work otherwise.
-
-Runs two small native functions inside FS, checks their results, and restores the
-original instructions. Switch 2 only; no npm install or compiler needed.
 
 ## Code
 
