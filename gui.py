@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "kaiHENLauncher" / "kaihen"
+INSTALL_DIR = Path.cwd() / "kaihen"
 GITHUB_API = "https://api.github.com/repos/ouncebrew/kaihen/releases/latest"
 
 try:
