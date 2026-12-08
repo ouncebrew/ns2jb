@@ -134,9 +134,27 @@ class MainFrame(wx.Frame):
         adv_sizer.Add(distro_sizer, 0, wx.ALL, 4)
         sizer.Add(adv_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
+        log_label = wx.StaticText(panel, label="Log")
+        log_label.SetFont(font)
+        sizer.Add(log_label, 0, wx.LEFT | wx.TOP, 8)
+        self.log_box = wx.TextCtrl(
+            panel,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP | wx.HSCROLL,
+        )
+        mono = wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        self.log_box.SetFont(mono)
+        sizer.Add(self.log_box, 1, wx.EXPAND | wx.ALL, 8)
+
         panel.SetSizer(sizer)
 
     def append_log(self, stream, text):
+        line = text.rstrip("\n")
+        if hasattr(self, "log_box") and self.log_box:
+            prefix = "" if stream == "stdout" else f"[{stream}] "
+            try:
+                self.log_box.AppendText(prefix + line + "\n")
+            except Exception:
+                pass
         try:
             self.status_txt.SetLabel(text)
         except Exception:
@@ -296,6 +314,8 @@ class MainFrame(wx.Frame):
         self.start_btn.Disable()
         self.progress.SetValue(0)
         self.status_txt.SetLabel("Starting...")
+        if hasattr(self, "log_box") and self.log_box:
+            self.log_box.Clear()
         self.run_dir = None
         self.instructions = []
         if self.popup is not None:
