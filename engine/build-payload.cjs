@@ -64,6 +64,32 @@ function packageNso(elf) {
   return Buffer.concat([header, name, ...segments.map(row => row.bytes)]);
 }
 
+function build({directory, sources, mainFile, manifestFile,
+  zig = 'zig', verify = false}) {
+  check(execFileSync(zig, ['version'], {encoding: 'utf8'}).trim() === '0.15.2', 'Reproducible builds require Zig 0.15.2');
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'switch2-payload-'));
+  try {
+    const elfFile = path.join(output, 'payload.elf');
+    execFileSync(zig, ['build-exe', '-target', 'aarch64-freestanding-none', '-O', 'ReleaseSmall', '-fPIC',
+      '-fno-stack-protector', '-fno-stack-check', '-fno-sanitize-c', '-fno-compiler-rt', '-fno-unwind-tables',
+      '-flld', '--script', path.join(directory, 'layout.ld'), '-fentry=_start',
+      '-cflags', '-ffreestanding', '-fno-builtin', '--',
+      ...sources.map(name => path.resolve(directory, name)),
+      '-femit-bin=' + elfFile], {stdio: 'inherit'});
+    const image = packageNso(fs.readFileSync(elfFile));
+    if (verify) check(image.equals(fs.readFileSync(mainFile)), 'Rebuilt payload differs from the shipped image');
+    else {
+      fs.writeFileSync(mainFile, image);
+      if (manifestFile) {
+        const manifest = JSON.parse(fs.readFileSync(manifestFile));
+        Object.assign(manifest, {payloadBytes: image.length, payloadSha256: hash(image).toString('hex')});
+        fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+      }
+    }
+    return {bytes: image.length, sha256: hash(image).toString('hex'), matched: verify};
+  } finally {fs.rmSync(output, {recursive: true, force: true});}
+}
+
 function main(args = process.argv.slice(2)) {
   let zig = 'zig', verify = false;
   for (let i = 0; i < args.length; i++) {
@@ -71,28 +97,12 @@ function main(args = process.argv.slice(2)) {
     else if (args[i] === '--zig' && args[i + 1]) zig = args[++i];
     else throw Error('Unknown build argument: ' + args[i]);
   }
-  check(execFileSync(zig, ['version'], {encoding: 'utf8'}).trim() === '0.15.2', 'Reproducible builds require Zig 0.15.2');
   const directory = path.join(__dirname, 'switch2/ro/payload');
-  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'switch2-payload-'));
-  try {
-  const elfFile = path.join(output, 'payload.elf');
-  execFileSync(zig, ['build-exe', '-target', 'aarch64-freestanding-none', '-O', 'ReleaseSmall', '-fPIC',
-    '-fno-stack-protector', '-fno-stack-check', '-fno-sanitize-c', '-fno-compiler-rt', '-fno-unwind-tables',
-    '-flld', '--script', path.join(directory, 'layout.ld'), '-fentry=_start',
-    '-cflags', '-ffreestanding', '-fno-builtin', '--', ...['main.c', 'process.c', 'start.S'].map(name => path.join(directory, name)),
-    '-femit-bin=' + elfFile], {stdio: 'inherit'});
-  const image = packageNso(fs.readFileSync(elfFile));
   const mainFile = path.join(directory, 'main'), manifestFile = path.join(directory, 'manifest.json');
-  const manifest = JSON.parse(fs.readFileSync(manifestFile));
-  if (verify) check(image.equals(fs.readFileSync(mainFile)), 'Rebuilt payload differs from the shipped image');
-  else {
-    fs.writeFileSync(mainFile, image);
-    Object.assign(manifest, {payloadBytes: image.length, payloadSha256: hash(image).toString('hex')});
-    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
-  }
-  console.log(JSON.stringify({bytes: image.length, sha256: hash(image).toString('hex'), matched: verify}));
-  } finally {fs.rmSync(output, {recursive: true, force: true});}
+  console.log(JSON.stringify(build({directory,
+    sources: ['main.c', 'process.c', 'start.S'], mainFile, manifestFile,
+    zig, verify})));
 }
 
-module.exports = {sections, packageNso};
+module.exports = {build, sections, packageNso};
 if (require.main === module) try {main();} catch (error) {console.error(error.message); process.exitCode = 1;}

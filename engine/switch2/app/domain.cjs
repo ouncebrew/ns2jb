@@ -3,11 +3,11 @@ const {u32, u64, check} = require("./session.cjs");
 const wire = require("../../shared/domain.cjs");
 
 async function send(s, label, handle, packet, format = {}) {
-  await s.write(s.base, packet);
-  const transport = await s.call('send', s.base, 4096, handle);
+  const exchanged = await s.transact(handle, packet);
+  const transport = exchanged.result;
   await s.record({operation: label, handle, transport});
   check(!transport, label + ': transport failed ' + transport);
-  const bytes = await s.readOwned(s.base, 256);
+  const bytes = exchanged.output;
   const reply = wire.response(bytes, format);
   for (const child of [...reply.moves, ...reply.copies]) s.handles.add(child);
   await s.record({operation: label + ' reply', result: reply.result,
@@ -46,8 +46,8 @@ async function copyObject(s, domain, objectId) {
 }
 
 async function closeObject(s, domain, objectId) {
-  await s.write(s.base, wire.closeObject(objectId));
-  const transport = await s.call('send', s.base, 4096, domain.handle);
+  const transport = (await s.transact(domain.handle,
+    wire.closeObject(objectId), 0)).result;
   await s.record({operation: domain.label + ' CloseObject', objectId, transport});
   check(!transport, 'Owned domain object did not close');
 }

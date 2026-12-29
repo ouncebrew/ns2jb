@@ -2,17 +2,18 @@
 // Pointer inspection over the retained two-cache FS memory endpoint.
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const {runPath} = require('../../shared/paths.cjs');
 const {request: requestOnce} = require('./endpoint.cjs');
-const rpc = require('../../shared/rpc.cjs');
 const crypto = require('node:crypto');
+const {MIN_FS_ADDRESS, FS_ADDRESS_LIMIT} = require('../memory/address-range.cjs');
+const accounting = require('../../shared/accounting.cjs');
+const {captureBytes} = require('../memory/capture-bytes.cjs');
 
 const check = (ok, message) => { if (!ok) throw Error(message); };
 const hex = value => '0x' + value.toString(16);
 
 function address(value, length = 1) {
-  check(Number.isSafeInteger(value) && value >= 2 ** 32 &&
-    Number.isSafeInteger(length) && length > 0 && value + length <= 2 ** 39,
+  check(Number.isSafeInteger(value) && value >= MIN_FS_ADDRESS &&
+    Number.isSafeInteger(length) && length > 0 && value + length <= FS_ADDRESS_LIMIT,
   'Expected a canonical FS address and a positive length');
   return value;
 }
@@ -24,33 +25,11 @@ function encodeU64(value) {
   return bytes;
 }
 
-// Scan captured bytes only. A pointer-shaped value is not proof of a mapping.
-function pointerFields(bytes, base, ranges = []) {
-  address(base, bytes.length);
-  const fields = [];
-  for (let offset = (8 - base % 8) % 8; offset + 8 <= bytes.length; offset += 8) {
-    const raw = bytes.readBigUInt64LE(offset);
-    if (raw < 0x100000000n || raw >= 0x8000000000n) continue;
-    const target = Number(raw);
-    if (ranges.length && !ranges.some(([start, end]) => start <= target && target < end)) continue;
-    fields.push({address: base + offset, offset, target});
-  }
-  return fields;
-}
-
-function references(bytes, base, target) {
-  address(base, bytes.length);
-  const needle = encodeU64(target), found = [];
-  for (let offset = (8 - base % 8) % 8; offset + 8 <= bytes.length; offset += 8) {
-    if (bytes.subarray(offset, offset + 8).equals(needle)) found.push(base + offset);
-  }
-  return found;
-}
-
 class Memory {
-  constructor(read, write) {
+  constructor(read, readMany, writeMany) {
     this.readBytes = read;
-    this.writeBytes = write;
+    this.readManyBytes = readMany;
+    this.writeManyBytes = writeMany;
   }
 
   async read(at, length) {
@@ -60,6 +39,32 @@ class Memory {
     return bytes;
   }
 
+  async readMany(ranges) {
+    check(Array.isArray(ranges) && ranges.length > 0 && ranges.length <= 32,
+      'Read-many requires 1..32 ranges');
+    let length = 0;
+    const normalized = ranges.map(range => {
+      check(range && typeof range === 'object', 'Read-many ranges must be objects');
+      address(range.address, range.length);
+      length += range.length;
+      check(length <= 0x600000, 'Read-many is limited to 6 MiB total');
+      return {address: range.address, length: range.length};
+    });
+    let parts;
+    if (this.readManyBytes) parts = await this.readManyBytes(normalized);
+    else {
+      parts = [];
+      for (const range of normalized) parts.push(await this.read(range.address, range.length));
+    }
+    check(Array.isArray(parts) && parts.length === normalized.length,
+      'Read-many returned the wrong number of ranges');
+    return parts.map((bytes, index) => {
+      check(Buffer.isBuffer(bytes) && bytes.length === normalized[index].length,
+        'A read-many range was truncated');
+      return bytes;
+    });
+  }
+
   async u32(at) { return (await this.read(at, 4)).readUInt32LE(); }
   async u64(at) { return (await this.read(at, 8)).readBigUInt64LE(); }
 
@@ -67,7 +72,7 @@ class Memory {
     const value = await this.u64(at);
     if (value === 0n) return 0;
     // Do not silently strip PAC or tag bits from a value that is not a pointer.
-    check(value >= 0x100000000n && value < 0x8000000000n,
+    check(value >= BigInt(MIN_FS_ADDRESS) && value < BigInt(FS_ADDRESS_LIMIT),
       'Noncanonical pointer at ' + hex(at) + ': ' + hex(value));
     return Number(value);
   }
@@ -107,12 +112,30 @@ class Memory {
   }
 
   async write(at, expected, replacement) {
-    check(this.writeBytes && Buffer.isBuffer(expected) && Buffer.isBuffer(replacement) &&
+    check(Buffer.isBuffer(expected) && Buffer.isBuffer(replacement) &&
       expected.length === replacement.length, 'Writes require equal-sized expected and replacement bytes');
-    check((await this.read(at, expected.length)).equals(expected), 'Expected memory bytes differ at ' + hex(at));
-    const result = await this.writeBytes(at, expected, replacement);
-    check((await this.read(at, replacement.length)).equals(replacement), 'Write readback differs at ' + hex(at));
-    return result;
+    return this.writeMany([{address: at, expected, replacement}]);
+  }
+
+  async writeMany(writes) {
+    check(this.writeManyBytes && Array.isArray(writes) && writes.length > 0 && writes.length <= 16,
+      'Write-many requires 1..16 ranges and a verified backend');
+    let total = 0;
+    const normalized = writes.map((item, index) => {
+      check(item && Buffer.isBuffer(item.expected) && Buffer.isBuffer(item.replacement) &&
+        item.expected.length > 0 && item.expected.length === item.replacement.length &&
+        !item.expected.equals(item.replacement),
+      'Write-many range ' + index + ' requires distinct equal-sized buffers');
+      address(item.address, item.expected.length);
+      total += item.expected.length;
+      check(total <= 0x10000, 'Write-many is limited to 64 KiB total');
+      return item;
+    });
+    const ordered = [...normalized].sort((left, right) => left.address - right.address);
+    check(ordered.every((item, index) => !index ||
+      ordered[index - 1].address + ordered[index - 1].expected.length <= item.address),
+    'Write-many ranges must not overlap');
+    return this.writeManyBytes(normalized);
   }
 
   async writeU64(at, expected, replacement) {
@@ -120,13 +143,16 @@ class Memory {
   }
 }
 
-async function connect(reportFile) {
+async function connect(reportFile, options = {}) {
+  const rpc = require('../../shared/rpc.cjs');
   if (!reportFile) {
-    const current = JSON.parse(await fs.readFile(runPath('switch2', 'current-acquisition.json')));
+    const current = JSON.parse(await fs.readFile(path.join(__dirname, '../current-acquisition.json')));
     reportFile = current.report;
   }
   reportFile = path.resolve(reportFile);
-  const report = JSON.parse(await fs.readFile(reportFile));
+  const controller = options.controller || null;
+  const report = controller?.report ||
+    JSON.parse(await fs.readFile(reportFile));
   const boot = {...rpc.a, ...await rpc.request({command: 'status'})};
   check(boot.ready && boot.platform === 2 && boot.session === report.session && report.retainedMemory?.ready &&
     report.retainedMemory.zeroCountVerified && !report.retainedMemory.pending,
@@ -137,9 +163,17 @@ async function connect(reportFile) {
     // A full CodeFS file can require hundreds of bounded console reads inside
     // one serialized controller request. Keep its host deadline above that
     // expected transfer time without changing ordinary request deadlines.
-    const timeoutMs = ['root-native-file-capture', 'root-native-file-stage'].includes(command.command) ?
-      15 * 60 * 1000 : 60000;
-    const result = queue.then(() => requestOnce(socketPath, command, timeoutMs));
+    const largeRetainedRead =
+      (command.command === 'retained-read' && command.length > 0x100000) ||
+      (command.command === 'retained-read-many' && command.ranges?.reduce(
+        (sum, range) => sum + range.length, 0) > 0x100000);
+    const timeoutMs = command.command === 'root-native-file-capture' ? 15 * 60 * 1000 :
+      largeRetainedRead ? 5 * 60 * 1000 : 60000;
+    const result = queue.then(() => {
+      if (!controller) return requestOnce(socketPath, command, timeoutMs);
+      accounting.controller(command);
+      return controller.request(command);
+    });
     queue = result.catch(() => {});
     return result;
   };
@@ -154,23 +188,51 @@ async function connect(reportFile) {
     const result = await request({command: 'retained-read', address: at, length});
     check(result.address === at && result.length === length && result.requiresCorruption === false &&
       result.corruptionCount === info.corruptionCount, 'Memory response does not match its request');
-    const bytes = await fs.readFile(result.outputFile);
+    const bytes = captureBytes(result) || await fs.readFile(result.outputFile);
     check(bytes.length === length && crypto.createHash('sha256').update(bytes).digest('hex') === result.sha256,
       'Saved capture length or hash differs');
     memory.captures.push(result);
     return bytes;
   };
-  const write = async (at, expected, replacement) => {
-    check(replacement.length <= 0x10000, 'One write is limited to 64 KiB');
-    const result = await request({command: 'retained-write', address: at,
-      expectedHex: expected.toString('hex'), hex: replacement.toString('hex')});
-    check(result.verified && result.requiresCorruption === false && result.corruptionCount === info.corruptionCount,
-      'The endpoint did not verify the retained write');
+  const readMany = async ranges => {
+    const result = await request({command: 'retained-read-many', ranges});
+    let length = 0;
+    const expected = ranges.map(range => {
+      const item = {address: range.address, length: range.length, offset: length};
+      length += range.length;
+      return item;
+    });
+    check(result.length === length && result.requiresCorruption === false &&
+      result.corruptionCount === info.corruptionCount && Array.isArray(result.ranges) &&
+      result.ranges.length === expected.length && result.ranges.every((range, index) =>
+        range.address === expected[index].address && range.length === expected[index].length &&
+        range.offset === expected[index].offset),
+    'Read-many response does not match its request');
+    const bytes = captureBytes(result) || await fs.readFile(result.outputFile);
+    check(bytes.length === length && crypto.createHash('sha256').update(bytes).digest('hex') === result.sha256,
+      'Saved read-many capture length or hash differs');
+    memory.captures.push(result);
+    return expected.map(range => bytes.subarray(range.offset, range.offset + range.length));
+  };
+  const writeMany = async writes => {
+    const expected = writes.map((item, index) => ({index, address: item.address,
+      length: item.expected.length, expectedHex: item.expected.toString('hex'),
+      hex: item.replacement.toString('hex')}));
+    const result = await request({command: 'retained-write-many', writes: expected});
+    check(result.verified && result.length === expected.reduce((sum, item) => sum + item.length, 0) &&
+      result.requiresCorruption === false && result.corruptionCount === info.corruptionCount &&
+      Array.isArray(result.writes) && result.writes.length === expected.length &&
+      result.writes.every((item, index) => item.index === expected[index].index &&
+        item.address === expected[index].address && item.length === expected[index].length &&
+        item.expectedHex === expected[index].expectedHex && item.hex === expected[index].hex &&
+        item.verified === true),
+    'Write-many response does not prove every requested replacement');
     return result;
   };
-  memory = new Memory(read, write);
-  Object.assign(memory, {info, report, reportFile, request, captures: []});
+  memory = new Memory(read, readMany, writeMany);
+  Object.assign(memory, {info, report, reportFile, request, captures: [],
+    artifacts: controller?.artifacts || null, direct: Boolean(controller)});
   return memory;
 }
 
-module.exports = {Memory, connect, pointerFields, references, encodeU64};
+module.exports = {Memory, connect, encodeU64};

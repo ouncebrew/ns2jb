@@ -97,6 +97,87 @@ function filesToDelete(files) {
   return replacedFiles.filter(file => targets.has(file.replacement)).map(file => file.path);
 }
 
+// The SD-card files that the launch needs. HEN's bootstrap reads hen/main from
+// the card, so a package without it cannot start HEN.
+const requiredCardFiles = ['/kaihen/bin/hen/main'];
+// LayeredFS and the game launch use these. Without them the launch still goes
+// on, so they are reported as warnings.
+const optionalCardFiles = [
+  '/kaihen/bin/game/main',
+  '/kaihen/bin/attach/subsdk',
+  '/kaihen/bin/creport/rtld',
+  '/kaihen/lib/libounce.so.1',
+];
+
+// HEN starts every plugin in /kaihen/plugins/<name>/ itself, and skips one
+// whose <name>.nso is not a complete NSO (ounce::isCompleteNso in
+// hen/source/plugin_image.hpp). The same check runs here, so a broken plugin
+// is reported before SmileBASIC is used. A <name>.nso placed directly in
+// /kaihen/plugins is moved into its folder at boot, so it counts too.
+const NsoHeaderSize = 0x100;
+
+function isCompleteNso(source) {
+  const size = fs.statSync(source).size;
+  if (size < NsoHeaderSize) return false;
+  const header = Buffer.alloc(NsoHeaderSize);
+  const fd = fs.openSync(source, 'r');
+  try {
+    fs.readSync(fd, header, 0, NsoHeaderSize, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (header.toString('latin1', 0, 4) !== 'NSO0') return false;
+  for (let segment = 0; segment < 3; segment++) {
+    const offset = header.readUInt32LE(0x10 + segment * 0x10);
+    const storedSize = header.readUInt32LE(0x60 + segment * 4);
+    if (offset + storedSize > size) return false;
+  }
+  return true;
+}
+
+function checkPlugins(files) {
+  const pluginRoot = '/kaihen/plugins/';
+  const plugins = new Map();
+  const add = (name, file) => {
+    if (!plugins.has(name)) plugins.set(name, undefined);
+    if (file) plugins.set(name, file);
+  };
+  for (const file of files) {
+    if (!file.target.startsWith(pluginRoot)) continue;
+    const rest = file.target.slice(pluginRoot.length);
+    let match = /^([^/]+)\.nso$/.exec(rest);
+    if (match) {
+      add(match[1], file);
+      continue;
+    }
+    match = /^([^/]+)\/(.+)$/.exec(rest);
+    if (match) add(match[1], match[2] === `${match[1]}.nso` ? file : undefined);
+  }
+  if (plugins.size === 0) {
+    console.log('No plugins in the package.');
+    return;
+  }
+  for (const [name, nso] of plugins) {
+    if (!nso) {
+      console.log(`Warning: plugin ${name} has no ${name}.nso and will not start.`);
+    } else if (!isCompleteNso(nso.source)) {
+      console.log(`Warning: ${nso.source} is not a complete NSO; plugin ${name} will not start.`);
+    }
+  }
+  console.log(`Plugins in the package: ${[...plugins.keys()].join(', ')}`);
+}
+
+function checkPackage(files) {
+  const targets = new Set(files.map(file => file.target));
+  for (const target of requiredCardFiles) {
+    if (!targets.has(target)) throw Error(`Package has no SD-card file ${target}`);
+  }
+  for (const target of optionalCardFiles) {
+    if (!targets.has(target)) console.log(`Warning: package has no ${target}.`);
+  }
+  checkPlugins(files);
+}
+
 let acquisition;
 
 function observe(child) {
@@ -143,8 +224,10 @@ function stopChildren() {
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, stopChildren);
 
 async function main() {
+  // Checked before the console is touched, so a bad package leaves nothing running.
+  const files = sdcardFiles(ship);
+  checkPackage(files);
   const env = {...process.env,
-    NS2_BASIC_ARITY: process.env.NS2_BASIC_ARITY || '9',
     NS2_RO_IMAGE: roImage};
   acquisition = spawn(process.execPath, [runScript, '--rpc', ...(host ? [host] : [])],
     {stdio: ['inherit', 'pipe', 'inherit'], env});
@@ -161,7 +244,6 @@ async function main() {
   }
 
   process.env.NS2_RUN_DIR = run;
-  const files = sdcardFiles(ship);
   const {main: startHen} = require(path.join(run, 'switch2/ro/start-hen.cjs'));
   try {
     const started = await startHen(path.join(ship, 'bootstrap.bin'), files, filesToDelete(files));
@@ -174,6 +256,7 @@ async function main() {
   }
 
   console.log('HEN launch completed! Please quit SmileBASIC and launch a Switch 2 game while holding the R button, on the second launch you will get hbmenu');
+  console.log('Plugins start once startup is over. Their results are in sdmc:/kaihen/plugin-status.txt on the SD card.');
   console.log('Keep this process running until SmileBASIC closes.');
   if (acquisition.exitCode === null) {
     await new Promise(resolve => acquisition.once('exit', resolve));

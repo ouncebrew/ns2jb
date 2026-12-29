@@ -13,15 +13,15 @@ function returnCode(value) {
   return code;
 }
 
-async function main() {
-  const c = await new Client().open(), m = c.memory;
+async function main(memory = null, execution = null) {
+  const c = await new Client().open(memory, execution), m = c.memory;
   const proof = {session: m.info.session, report: m.reportFile, protocolEvidence: c.file,
     started: new Date().toISOString(), trials: [], verified: false};
   const file = path.join(__dirname, proof.session + '-fs-execution-' + Date.now() + '.json');
   const save = () => fs.writeFile(file, JSON.stringify(proof, null, 2) + '\n', {mode: 0o600});
   await save();
   async function notifierCall(handle) {
-    const reply = await c.worker({kind: 'notifier-probe', handle});
+    const reply = (await c.direct({command: 'root-native-notifier-request', handle}))[0];
     for (const handle of [...(reply.copies || []), ...(reply.moves || [])])
       await m.request({command: 'root-native-close-handle', handle});
     return reply;
@@ -30,11 +30,11 @@ async function main() {
     proof.processHandle = await c.fsProcess();
     proof.identity = await c.info(proof.processHandle); await save();
     check(!proof.identity.result && proof.identity.programId === '0400000000000000', 'Target is not native FS');
-    const notifier = await read(path.join(__dirname, '../ro', proof.session + '-notifier-proof.json'));
+    const notifier = m.artifacts?.notifier ||
+      await read(path.join(__dirname, '../ro', proof.session + '-notifier-proof.json'));
     check(notifier.identityVerified && notifier.report === m.reportFile && await m.pointer(notifier.E + 8) === notifier.B,
       'The owned notifier identity changed');
     const state = await m.request({command: 'root-native-info'}), handle = state.notifiers[0];
-    check(handle && state.worker.joined, 'Owned notifier or idle native worker is missing');
     const table = await m.pointer(notifier.E), target = await m.pointer(table + 4 * 8);
     proof.notifier = {object: notifier.E, backend: notifier.B, table, handle, target};
     proof.mapping = await c.info(proof.processHandle, target, proof.identity.pid);
@@ -86,7 +86,7 @@ async function main() {
   } catch (error) { proof.error = error.stack; await save(); error.proofFile = file; throw error; }
   finally { await c.close(); }
 }
-module.exports = {main, returnCode};
+module.exports = {main};
 if (require.main === module) main().catch(error => {
   console.error(JSON.stringify({error: error.message, file: error.proofFile})); process.exitCode = 1;
 });

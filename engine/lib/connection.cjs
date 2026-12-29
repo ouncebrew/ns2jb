@@ -1,19 +1,19 @@
 const net = require('node:net');
-
 const HELLO_BYTES = 128;
 const MAGIC = 0x31545344;
 
 // TCP may split a record anywhere. A timeout ends the connection; requests
 // cannot be replayed because a native operation might already have completed.
 class Connection {
-  constructor(socket, timeout = 120000) {
+  constructor(socket, timeout = 30000) {
     this.socket = socket;
     this.timeout = timeout;
     this.buffer = Buffer.alloc(0);
     socket.setNoDelay(true);
     socket.on('data', bytes => {
       this.buffer = Buffer.concat([this.buffer, bytes]);
-      if (this.buffer.length > 0x100000) this.fail(Error('Unexpected console output'));
+      if (this.buffer.length > 0x200000)
+        this.fail(Error('Unexpected console output'));
       this.drain();
     });
     socket.on('error', error => this.fail(error));
@@ -72,7 +72,8 @@ function parseHello(bytes) {
   if (words.some(value => value > BigInt(Number.MAX_SAFE_INTEGER)))
     throw Error('Console greeting contains an imprecise address');
   const values = words.map(Number);
-  if (values[0] !== MAGIC || values[1] !== 1 || values[2] !== 2)
+  const protocol = values[1];
+  if (values[0] !== MAGIC || ![1, 2].includes(protocol) || values[2] !== 2)
     throw Error('Wrong launcher protocol or console type');
   const names = ['scratch', 'scratchBytes', 'main', 'sdk', 'got', 'memmove', 'backing', 'controller'];
   const addresses = Object.fromEntries(names.map((name, index) => [name, values[index + 3]]));
@@ -86,7 +87,7 @@ function parseHello(bytes) {
       got !== main + 0x9c92f0 || memmove !== sdk + 0x5872f0 ||
       values[15] !== 3925528160)
     throw Error('Unsupported SmileBASIC SDK or bootstrap layout');
-  return {...addresses, platform: 2, sdkCrc32: values[15]};
+  return {...addresses, platform: 2, protocol, sdkCrc32: values[15]};
 }
 
 async function listen({host, port, onWaiting, timeout = 10 * 60 * 1000}) {
@@ -109,16 +110,22 @@ async function listen({host, port, onWaiting, timeout = 10 * 60 * 1000}) {
       const connection = new Connection(socket, 10000);
       pending.add(connection);
       connection.read(HELLO_BYTES).then(bytes => {
-        if (finished) throw Error('Pairing has ended');
+        if (finished) throw Error('Connection wait has ended');
         const addresses = parseHello(bytes);
         pending.delete(connection);
         stop();
         for (const other of pending) other.close();
+        // Recursive save-data cleanup can legitimately spend longer than 30
+        // seconds deleting and committing the 16 MiB probe tree. Never replay
+        // a timed-out native request, but allow it enough time to answer.
         connection.timeout = 120000;
         resolve({connection, addresses});
-      }).catch(() => {pending.delete(connection); connection.close();});
+      }).catch(error => {
+        pending.delete(connection); connection.close();
+        if (error.message === 'Wrong launcher protocol or console type') fail(error);
+      });
     });
-    timer = setTimeout(() => fail(Error('No console connected before the pairing deadline')), timeout);
+    timer = setTimeout(() => fail(Error('No console connected before the listener deadline')), timeout);
     server.listen(port, host, () => {
       try {onWaiting?.();}
       catch (error) {fail(error);}
@@ -126,4 +133,4 @@ async function listen({host, port, onWaiting, timeout = 10 * 60 * 1000}) {
   });
 }
 
-module.exports = {Connection, HELLO_BYTES, MAGIC, parseHello, listen};
+module.exports = {Connection, MAGIC, parseHello, listen};

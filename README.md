@@ -8,17 +8,31 @@ Piracy is not supported.
 # THERE HAVE BEEN REPORTS OF **BRICKS**. THUS, WHENEVER REBOOTING/POWERING OFF YOUR CONSOLE, ALWAYS HARD REBOOT, INCLUDING BETWEEN ATTEMPTS. DO NOT CLOSE THE GAME AFTER A FAILED ATTEMPT, HARD REBOOT BY HOLDING POWER FOR 12S
 
 ## GUI
-NS2JB has a GUI now!
+
+A native window GUI is included (`gui.py`, wxPython). It runs on Windows,
+macOS and Linux, and drives the same `hen.cjs` backend as the command line. It
+shows the live log and the SmileBASIC commands to enter, and lets you pick the
+PC LAN IP and the kaiHEN package folder.
+
+Requirements: Python 3 with `wxPython` (`pip install wxPython`) and Node.js 22+.
+
+Launch (no console window):
+
+```sh
+pythonw gui.py
+```
+
+or double-click `start-gui.bat` on Windows. Optional: `--arity 9` (default 5).
+
+The **kaiHEN package** field takes the folder that directly contains
+`bootstrap.bin` and `sdcard/` (for example, a kaiHEN `dist` folder). Leave it
+empty to use the latest kaiHEN release, which the GUI downloads into `kaihen/`.
 
 ## Load kaiHEN改変
-Use the GUI or follow the manual steps
 
 Note: You need an SD card plugged in for kaiHEN改変, either formatted FAT32 or EXFAT.
-Both regular microSD cards (press home on the popup to ignore it) and microSD Express cards work, but SD Express cards are reccomended due to the lack of nags and superior transfer speeds
 
 You are not required to move any files to your SD card.
-
-If you are using Windows, WSL is required
 
 1. Download a release from [kaiHEN](https://github.com/ouncebrew/kaihen) and
    unzip it on your computer. Pass `--dir` the extracted directory that
@@ -48,22 +62,40 @@ If you are using Windows, WSL is required
    open hbmenu. If a game policy was already saved, hbmenu may open on the
    first R-held launch.
 
-You need **SmileBASIC 4.4.9 (or the unpatched 4.4.6 demo)***, **system software 23.0.1 (23.0.0 also works)**, **Node.js 22+**, **WSL if using Windows** and **No Ultranag**, alongside 20MB of free space in your smilebasic save
-The computer and console must be on the same reachable network. Ethernet has the most recorded
-successful runs; acquisition has also been tested over Wi-Fi.
+You need **SmileBASIC 4.4.9 (and now the demo version works as well!)**, **system software 23.0.1**, **Node.js 22+** on
+Windows, macOS or Linux, and over **20 MiB free** in the SmileBASIC save. The
+computer and console must be on the same reachable network. Ethernet has the
+most recorded successful runs; acquisition has also been tested over Wi-Fi.
 
 Notes:
 
 - Wi-Fi acquisition is timing-sensitive and can fail on a particular run or
   console even when the host and console can reach each other.
 - Keep the game on internal storage of the console, not SD.
-- FS exploit is still very unstable. At best you might get a 20% success rate.
+- This is experimental research software. It has been tested extensively, but
+  rare failures are still under investigation.
+- If a run ends with an error or the console stops responding, restart the
+  console before trying again.
+- This repo isn't intended to use as an API to build other apps on. Use it for
+  debugging only.
+
+## kaiHEN plugins
+
+Everything under the package's `sdcard/` folder is copied to the SD card at
+the same path, so a plugin goes in `sdcard/kaihen/plugins/<name>/<name>.nso`
+(see kaiHEN's `libkaihen/PLUGINS.md`). HEN starts each plugin after boot and
+writes `/kaihen/plugin-status.txt` on the card. Before the console is used,
+`hen.cjs` checks the package and reports plugins whose `.nso` is missing or
+incomplete, since HEN would not start those.
 
 ## One-time setup
 
 In SmileBASIC’s **Make a Program**, enter `bootstrap.bas` into slot 0 and save it
 as `NS2`. A USB keyboard helps. The ZIP is a computer package, not a SmileBASIC
 import file; there is no published download key.
+
+Use the bundled bootstrap for a new setup. The listener also accepts the
+original nine-argument bootstrap and Kurumuz's five-argument bootstrap.
 
 For the demo version, you have to use code to save the file in direct mode:
 
@@ -101,22 +133,27 @@ PRGEDIT 0:C$="":FOR I=0 TO PRGSIZE(0)-1:C$=C$+PRGGET$() :NEXT:SAVEV "TXT:NS2",C$
    supplied with this repo uses the normal five-argument form, so alternatively
    you can rewrite the bootstrap.
 
-Keep SmileBASIC open and the computer awake until **FS execution verified**.
-Restart the console when finished; that also restores the original RO process.
-This demo does not install custom firmware or persistence.
+Keep SmileBASIC open and the computer awake until **Exploit verified and FS
+resources released**. Restart the console when finished; that also restores
+the original RO process. This demo does not install custom firmware or
+persistence.
+
+The runner may retry automatically after confirming that the previous attempt
+cleaned up safely. If it exits with an error, keep its `runs/switch2-*` folder
+and restart the console before trying again. Enter `REMOVE` only once per
+SmileBASIC process.
 
 ## Optional held RPC
 
 To keep the same SmileBASIC-backed RPC available after the 4/4 checks, start a
-fresh run with `node run.cjs --rpc [computer-IP]`. If you use the local keyboard
-launcher, run `./connect-upstream.sh --rpc [computer-IP]` from its parent folder.
-The normal run still closes its RPC after verification.
+fresh run with `node run.cjs --rpc [computer-IP]`. The normal run still closes
+its RPC after verification.
 
-Once 4/4 is verified, the runner prints its `runs/switch2-*` folder and stays
-open. In this mode it keeps both the SmileBASIC RPC and the existing FS memory
-endpoint alive; it does not retire the FS worker after verification. The FS
-instruction changes have already been restored, and the temporary RO donor
-files have been cleaned up. In another terminal, check the connection with:
+Once `RPC ready` is printed, the runner prints its `runs/switch2-*` folder and
+stays open. In this mode it keeps both the SmileBASIC RPC and the existing FS
+memory endpoint alive; it does not retire the FS endpoint after verification.
+The temporary RO donor package has already been removed. In another
+terminal, check the connection with:
 
 ```sh
 node rpc.cjs runs/switch2-RUNID status
@@ -138,35 +175,101 @@ connection. A disconnect also ends the held run and attempts cleanup. A failed
 or interrupted cleanup may require a console restart. Tools that use the FS
 endpoint must finish their requests before the held run is stopped.
 
-If acquisition fails before HEN is loaded, keep the `runs` folder, close and
-reopen SmileBASIC, and retry on the same console boot. Enter `REMOVE` only
-once per application process. Restart the console if the UI or process cannot
-be closed normally, or if an already loaded HEN must be replaced. Logs and
-temporary memory captures stay in `runs`; they are not part of the
-distributable.
+## Optional tag-language repair
 
-## GUI
-
-A native window GUI is included (`gui.py`, wxPython). It drives the same Node.js
-backend (`run.cjs` / `hen.cjs`) and shows live logs, SmileBASIC commands, and
-the held RPC client.
-
-Requirements: Python 3 with `wxPython` (`pip install wxPython`) and Node.js 22+.
-
-Launch (no console window):
+To repair SmileBASIC's stale tag-language byte in a fresh one-shot session:
 
 ```sh
-pythonw gui.pyw
+node run.cjs --repair-tag-language [computer-IP]
 ```
 
-or double-click `start-gui.bat` on Windows. Optional: `--arity 9` (default 5).
-The GUI lets you pick the PC LAN IP, select the kaiHEN package directory, and
-send RPC commands.
+The original `config.dat` is backed up and verified automatically before the
+one-byte repair.
+
+## Optional system-code dump
+
+To capture accessible installed system-program code from your own console, use
+this command **instead of** `node run.cjs` for a fresh attempt:
+
+```sh
+node dump-firmware.cjs [computer-IP]
+```
+
+Follow the same SmileBASIC steps above. After the exploit succeeds, the command
+verifies that the temporary FS instruction changes were restored. Before the
+runner closes its RPC, it asks NCM for the installed, full system-program IDs
+and reads each accessible CodeFS `main.npdm` and `main` file. If the dump
+completes, it then performs the normal exploit cleanup. You do not need to race
+to start a second command after 4/4; the ordinary `run.cjs` closes its RPC at
+the end. `node run.cjs --dump-firmware [computer-IP]` is equivalent. You can
+combine `--dump-firmware --rpc` to hold the RPC after the dump finishes.
+
+Each run writes to its own `dumps/switch2-RUNID/` directory. Open its
+`firmware-dump.json` for the title inventory, per-file SHA-256 hashes, and
+entries whose CodeFS was unavailable. Captured files are in per-title
+directories alongside `ncm-system-programs.bin`. A later dump does not clear
+earlier run directories, and ordinary `run.cjs` runs do not touch them. Run
+logs remain in `runs/`. The runner prints the exact manifest path when it
+finishes.
+
+Set `NS2_FIRMWARE_NPDM_ONLY=1` to collect only each accessible `main.npdm`.
+This is not a raw NAND or complete firmware dump.
+
+At startup, the runner checks the roots of SmileBASIC's inspected `save` and
+`tmp` mounts and deletes every file or directory whose name starts with
+`NS2_GAP`. Directories are deleted recursively. This no longer depends on
+previous run reports or checks the entry's contents, so do not keep personal
+files with that prefix on either mount. Other names and mounts are untouched;
+the runner does not wipe all of `tmp`.
+
+## What this fork improves
+
+This fork aims to make the exploit work across the two Switch 2 memory layouts
+we observed before and after installing the microSD Express support update. The
+original could get through the initial exploit, then fail while starting its
+native helper; this fork adapts to either observed layout.
+
+Supports demo version.
+
+To check for the microSD Express support update, open **System Settings →
+Support/Health & Safety** and look at item 3. On our test console it showed
+**(B)** after the update. If yours shows **(B)**, use this fork: the original
+fixed-layout version may fail on the layout we observed after the update. This
+fork also supports the layout we observed before the update, so you can use it
+even if item 3 does not show **(B)**.
+
+It also reduces some avoidable failures: it spends less time searching memory,
+gives timing-sensitive steps more bounded chances to succeed, accepts a valid
+memory pattern the original rejected, and handles leftover temporary files
+from interrupted runs. A free-space check that could reject exactly enough
+space is fixed, and failures produce more useful diagnostics.
+
+This version also replaces Stage 2 and the later native-code launch sequence.
+The runner can retry after confirming cleanup, notices if another system
+service interferes with the run, and restores temporary changes before
+reporting success.
+
+These changes improve compatibility and recovery, but the exploit is still
+timing-sensitive. They are not a guarantee that every attempt—or every
+console—will succeed.
+
+The native protocol supports larger variable call and data batches while still
+accepting the original bootstrap protocol.
+
+Reusable console-resident VM and synchronous workers reduce host round trips.
+
+The host now waits up to 3 minutes of inactivity for a native-bridge request
+and up to 2 minutes for each console response after pairing. The initial
+console greeting still has a 10-second limit. These longer waits can avoid
+aborting a slow request that would work otherwise.
+
+Switch 2 only; no npm install or compiler needed.
 
 ## Code
 
-`run.cjs` is the host entrypoint. `engine/switch2/pipeline.cjs` contains the fixed
-launch sequence; `engine/switch2/process/fs-execute.cjs` contains the FS demo.
+`run.cjs` is the host entrypoint. `engine/switch2/pipeline.cjs` contains the
+launch sequence. Stage 2 is under `engine/switch2/memory/` and
+`engine/switch2/retained/`; Loader and RO setup are under `engine/switch2/ro/`.
 The native helper and its source are in `engine/switch2/ro/payload/`.
 Developers can reproduce it with Zig 0.15.2:
 `node engine/build-payload.cjs --check --zig /path/to/zig`.

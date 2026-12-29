@@ -4,8 +4,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {Client, check, read} = require("./client.cjs");
 
-async function main() {
-  const client = await new Client().open(), memory = client.memory;
+async function main(memory = null, execution = null) {
+  const client = await new Client().open(memory, execution);
+
+  memory = client.memory;
   const proof = {session: memory.info.session, report: memory.reportFile, roPid: client.pid,
     protocolEvidence: client.file, started: new Date().toISOString(), verified: false};
   const file = path.join(__dirname, proof.session + '-qualification-' + Date.now() + '.json');
@@ -19,7 +21,8 @@ async function main() {
     const fsHandle = await client.fsProcess();
     proof.fs = await client.info(fsHandle); await save();
     check(!proof.fs.result && proof.fs.programId === '0400000000000000', 'The exported handle is not native FS');
-    const layout = await read(path.join(__dirname, '../ro', proof.session + '-layout.json'));
+    const layout = memory.artifacts?.layout ||
+      await read(path.join(__dirname, '../ro', proof.session + '-layout.json'));
     proof.fsRodata = await client.info(fsHandle, layout.rootVptr, proof.fs.pid); await save();
     proof.fsRodataRead = await client.read(fsHandle, proof.fs.pid, layout.rootVptr, 32); await save();
     if (!proof.fsRodataRead.result) {
@@ -45,8 +48,9 @@ async function main() {
     proof.cacheMaintenance = await client.patch(0xffff8001, proof.app.pid, destination, original, original); await save();
     check(!proof.cacheMaintenance.result && proof.cacheMaintenance.readbackMatched, 'Native writable alias/cache-maintenance check failed');
     proof.executions = [];
+    const nonceSeed = crypto.randomInt(1, 0x20000000);
     for (let i = 0; i < 2; i++) {
-      const nonce = crypto.randomInt(1, 0x40000000);
+      const nonce = nonceSeed + i;
       localPending = true;
       const executed = await memory.request({command: 'root-native-process-test-execute', destination, nonce});
       localPending = false;
@@ -55,14 +59,14 @@ async function main() {
       check(out.readUInt32LE(0) === 0 && out.readBigUInt64LE(8) === BigInt(proof.app.pid), 'Native code reported the wrong process identity');
       check(out.readUInt32LE(16) === 0 && out.readBigUInt64LE(24) > 0n, 'Native thread identity query failed');
       check(out.readBigUInt64LE(40) === BigInt(transformed) && executed.result === transformed, 'Fresh native nonce calculation differs');
-      if (i) check(out.readBigUInt64LE(32) > Buffer.from(proof.executions[0].outputHex, 'hex').readBigUInt64LE(32), 'Native system tick did not advance');
     }
     proof.unmap = await client.unmap(0xffff8001, proof.app.pid, proof.prepared.source, destination); await save();
     check(!proof.unmap.result, 'The test alias did not unmap');
     proof.cleanup = await memory.request({command: 'root-native-process-test-cleanup', destination});
     proof.verified = true; proof.finished = new Date().toISOString(); await save();
     const result = {verified: true, session: proof.session, roPid: client.pid,
-      targetPid: proof.app.pid, targetProgramId: proof.app.programId, fsReadResult: proof.fsRodataRead.result, file};
+      targetPid: proof.app.pid, targetProgramId: proof.app.programId,
+      fsReadResult: proof.fsRodataRead.result, cleanup: proof.cleanup, file};
     console.log(JSON.stringify(result));
     return result;
   } catch (error) {

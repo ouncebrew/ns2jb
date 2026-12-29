@@ -1,9 +1,9 @@
 // Non-domain CMIF packets. Addresses and handles are supplied by the live session.
 function descriptor({address, size, mode = 0}) {
   const a = BigInt(address), n = BigInt(size);
-  if (a < 0n || a >= 1n << 39n || n < 0n || n >= 1n << 36n || ![0, 1, 3].includes(mode)) {
-    throw Error('Invalid map-alias descriptor');
-  }
+  if (a < 0n || a >= 1n << 39n || n < 0n || n >= 1n << 36n ||
+      !Number.isInteger(mode) || mode < 0 || mode > 3)
+    throw Error('IPC map-alias descriptor exceeds its encoded fields');
   const bytes = Buffer.alloc(12);
   bytes.writeUInt32LE(Number(n & 0xffffffffn));
   bytes.writeUInt32LE(Number(a & 0xffffffffn), 4);
@@ -13,7 +13,9 @@ function descriptor({address, size, mode = 0}) {
 }
 
 function packet(command, input = Buffer.alloc(0), {pid = false, copies = [], send = [], receive = []} = {}) {
-  if ([copies.length, send.length, receive.length].some(n => n > 15)) throw Error('Too many descriptors');
+  if (!Buffer.isBuffer(input) || copies.length > 15 || send.length > 15 ||
+      receive.length > 15)
+    throw Error('IPC packet exceeds its descriptor fields');
   const bytes = Buffer.alloc(256);
   const special = pid || copies.length > 0;
   bytes.writeUInt32LE((4 | send.length << 20 | receive.length << 24) >>> 0);
@@ -27,10 +29,38 @@ function packet(command, input = Buffer.alloc(0), {pid = false, copies = [], sen
   }
   for (const buffer of [...send, ...receive]) {descriptor(buffer).copy(bytes, at); at += 12;}
   at = (at + 15) & ~15;
-  if (at + 16 + input.length > bytes.length) throw Error('CMIF input exceeds packet capacity');
+  if (at + 16 + input.length > bytes.length)
+    throw Error('IPC packet payload exceeds one request page');
   bytes.write('SFCI', at);
   bytes.writeUInt32LE(command, at + 8);
   input.copy(bytes, at + 16);
+  return bytes;
+}
+
+// CMIF pointer (X) descriptors precede the aligned SFCI payload and use a
+// different eight-byte encoding from map-alias descriptors.
+function pointerPacket(command, input, descriptors) {
+  if (!Array.isArray(descriptors) || descriptors.length > 15 ||
+      descriptors.some(({address, size}) => {
+        const a = BigInt(address), n = BigInt(size);
+        return a < 0n || a >= 1n << 39n || n < 0n || n >= 1n << 16n;
+      }))
+    throw Error('IPC pointer packet exceeds its descriptor field');
+  const original = packet(command, input), bytes = Buffer.alloc(256);
+  original.copy(bytes, 0, 0, 8);
+  bytes.writeUInt32LE((4 | descriptors.length << 16) >>> 0);
+  let at = 8;
+  descriptors.forEach(({address, size}, index) => {
+    const a = BigInt(address);
+    bytes.writeUInt32LE(Number(BigInt(index) | BigInt(size) << 16n |
+      (a >> 36n & 7n) << 6n | (a >> 32n & 15n) << 12n), at);
+    bytes.writeUInt32LE(Number(a & 0xffffffffn), at + 4);
+    at += 8;
+  });
+  at = (at + 15) & ~15;
+  if (at + 16 + input.length > bytes.length)
+    throw Error('IPC pointer packet payload exceeds one request page');
+  original.copy(bytes, at, 16, 32 + input.length);
   return bytes;
 }
 
@@ -52,4 +82,4 @@ function response(bytes) {
   return {result, canonicalResult: result & 0x3fffff, copies, moves, data: bytes.subarray(at + 16)};
 }
 
-module.exports = {descriptor, packet, response};
+module.exports = {packet, pointerPacket, response};

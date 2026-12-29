@@ -1,146 +1,162 @@
-const fs = require('node:fs');
 const path = require('node:path');
-const readline = require('node:readline');
-const { spawn } = require('node:child_process');
-const { a } = require('../shared/rpc.cjs');
-const { request } = require('./tools/endpoint.cjs');
-const { verifyProof } = require('./memory/verify-proof.cjs');
-const { save, read } = require('./ro/runtime.cjs');
-const {stopChildAtDeadline, ACQUISITION_TIMEOUT_MS} = require('./acquisition-stop.cjs');
-const {readLiveReport} = require('./memory/live-report-read.cjs');
-const {qualifyCleanCandidateRetry} = require('./memory/clean-acquisition-retry.cjs');
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const {a} = require('../shared/rpc.cjs');
+const {verifyProof} = require('./memory/verify-proof.cjs');
+const {save, read} = require('./ro/runtime.cjs');
 
-// The acquisition owns native allocations until retire() completes.
-async function start() {
-  // Only the exact clean, pre-cache candidate-cost miss may retry. All other
-  // failures consume the application session, including deadline stops.
-  const MAX_ATTEMPTS = 3;
-  const overallDeadline = Date.now() + ACQUISITION_TIMEOUT_MS;
-  const attemptRows = [];
-  let lastError;
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
-    const logFile = path.join(__dirname,
-      attempt === 0 ? 'acquisition.log' : 'acquisition-' + (attempt + 1) + '.log');
+function hasParkedStage2Pool(report) {
+  const threads = report.retained?.threads, workers = report.retained?.workers;
+  const expected = report.workerPool?.workers;
+  if (report.workerPool?.kind !== 'two-generation-vm' ||
+      !Number.isInteger(expected) || expected <= 0 || report.retained?.released !== false ||
+      !Array.isArray(threads) || !Array.isArray(workers) || workers.length !== expected ||
+      threads.length !== workers.length)
+    return false;
+  const owned = new Set(threads);
+  return workers.every(worker => worker.controlFlow === 'vm' && !worker.joined &&
+    Number.isSafeInteger(worker.thread) && owned.delete(worker.thread)) && !owned.size;
+}
 
-    const log = fs.createWriteStream(logFile, { flags: 'wx', mode: 0o600 });
-    await new Promise((resolve, reject) => { log.once('open', resolve); log.once('error', reject); });
-    const child = spawn(process.execPath, [path.join(__dirname, 'memory/probe-reserved-gap.cjs')],
-      { cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    child.stdout.pipe(log, { end: false }); child.stderr.pipe(log, { end: false });
-    let reportFile, exited, spawnError;
-    child.once('error', error => { spawnError = error; });
-    const done = new Promise(resolve => child.once('close', (code, signal) => {
-      exited = { code, signal }; log.end(); resolve(exited);
-    }));
-    const lines = readline.createInterface({ input: child.stdout });
-    lines.on('line', line => {
-      let row;
-      try { row = JSON.parse(line); } catch { return; }
+// Acquisition and its retained controller run concurrently on this process's
+// event loop. They share the one serialized native transport; no child owns
+// console state that the production pipeline cannot account for directly.
+async function start(options = {}) {
+  let reportFile, control, executionDone = false,
+    executionError, memoryController, wake;
+  const notify = () => {if (wake) {const resolve = wake; wake = null; resolve();}};
+  const execution = require('./memory/probe-reserved-gap.cjs').main({
+    mounts: options.mounts,
+    onControl(value) {control = value;},
+    onMemoryController(value) {
+      // Keep the direct controller and its live report after endpoint closure;
+      // executionDone is the lifecycle authority. Cleanup still needs the
+      // final in-memory report after a successful retire request has stopped
+      // the socket-facing endpoint.
+      if (value) memoryController = value;
+      notify();
+    },
+    onStage(row) {
       if (row.stage === 'connected') reportFile = row.file;
-    });
-    const abandon = async () => {
-      if (!exited) child.kill('SIGKILL');
-      await done;
-    };
-    let deadlineHandled = false;
-    try {
-      const deadline = overallDeadline;
-      let report, recorded = false;
-      for (; ;) {
-        if (reportFile) {
-          report = await readLiveReport(reportFile, read);
-          if (!recorded) {
-            // Keep the scratch owner discoverable even if acquisition later fails.
-            await save(path.join(__dirname, 'current-acquisition.json'), { session: a.session, report: reportFile });
-            recorded = true;
-          }
-        }
-        if (report?.memoryControl?.ready) break;
-        if (exited || spawnError)
-          throw Error('FS acquisition did not complete. Inspect ' + logFile + '; restart the console before another launch.');
-        if (Date.now() >= deadline) {
-          deadlineHandled = true;
-          const stop = await stopChildAtDeadline(child, done);
-          let finalReport = null, reportReadError = null;
-          if (stop.closed && reportFile) {
-            try { finalReport = await read(reportFile); }
-            catch (error) { reportReadError = error.message; }
-          }
-          const ownedCleanupReported = Boolean(stop.termination === 'closed-after-sigterm' &&
-            finalReport?.cleanedUp === true && finalReport.control?.mode === 'closed' &&
-            finalReport.finished &&
-            !finalReport.cleanupError && !finalReport.placementUncertain &&
-            finalReport.retained?.base === 0 && finalReport.retained?.handles?.length === 0 &&
-            finalReport.retained?.threads?.length === 0 &&
-            finalReport.retained?.created?.length === 0 &&
-            finalReport.retained?.cacheNeedsRestore === false);
-          await save(path.join(__dirname, 'acquisition-supervisor.json'), {
-            stage: 'deadline-expired', timeoutMs: ACQUISITION_TIMEOUT_MS,
-            stop, report: reportFile || null, reportReadError,
-            ownedCleanupReported, consoleRestartRequired: true,
-          });
-          throw Error('FS acquisition exceeded its 25-minute deadline; ' +
-            (ownedCleanupReported ? 'the probe reported owned cleanup' : 'owned cleanup is unverified') +
-            '. Inspect ' + logFile + '; restart the console before another launch.');
-        }
-        await delay(500);
+      if (row.stage === 'memory-ready') {
+        reportFile = row.file;
       }
-      if (report.session !== a.session || report.error || report.cleanupError)
-        throw Error('FS acquisition has an error or belongs to another session');
-      const proof = await verifyProof(reportFile, a.session);
-      const supervisorReport = path.join(__dirname, 'acquisition-supervisor.json');
-      await save(supervisorReport, { stage: 'memory-ready',
-        attempts: [...attemptRows, {report: reportFile, log: logFile, exit: null}] });
-      const current = {
-        session: a.session, report: reportFile, supervisorReport,
-        socketPath: report.memoryControl.socketPath, proof, finished: new Date().toISOString()
-      };
-      await save(path.join(__dirname, 'current-acquisition.json'), current);
-      return {
-        ...current, abandon,
-        async retire() {
-          const latest = await read(reportFile);
-          const retained = latest.retainedMemory;
-          if (!latest.memoryControl?.ready || latest.placementUncertain || retained?.pending ||
-            latest.memoryControl.pending || latest.retained.threads.length ||
-            retained?.promoted && (!retained.ready || !retained.canonical || !retained.zeroCountVerified))
+      notify();
+    },
+  }).then(result => {
+    executionDone = true;
+    notify();
+    return result;
+  }, error => {
+    executionDone = true;
+    executionError = error;
+    reportFile ||= error.reportFile;
+    notify();
+    throw error;
+  });
+  // Observe a concurrent rejection immediately. Explicit awaits below still
+  // receive the original error.
+  execution.catch(() => {});
+
+  const abandon = async () => {
+    if (!executionDone) control?.abandon();
+    try {await execution;} catch {}
+  };
+  try {
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let report, recorded = false;
+    for (;;) {
+      if (reportFile && !recorded) {
+        // Keep the scratch owner discoverable even if acquisition later fails.
+        await save(path.join(__dirname, 'current-acquisition.json'),
+          {session: a.session, report: reportFile});
+        recorded = true;
+      }
+      if (memoryController) {
+        report = memoryController.report;
+        break;
+      }
+      if (executionDone || Date.now() >= deadline)
+        throw executionError || Error('FS acquisition did not become ready; inspect ' +
+          (reportFile || path.join(__dirname, 'memory')) +
+          ' and restart the console before another launch.');
+      await new Promise(resolve => {
+        const finish = () => {clearTimeout(timer); resolve();};
+        const timer = setTimeout(() => {
+          if (wake === finish) wake = null;
+          resolve();
+        }, 500);
+        wake = finish;
+      });
+    }
+    if (report.session !== a.session || report.error || report.cleanupError)
+      throw Error('FS acquisition has an error or belongs to another session');
+    const proof = await verifyProof(reportFile, a.session, report);
+    const supervisorReport = path.join(__dirname, 'acquisition-supervisor.json');
+    await save(supervisorReport, {stage: 'memory-ready', attempts: [{report: reportFile}]});
+    const current = {session: a.session, report: reportFile, supervisorReport,
+      socketPath: report.memoryControl.socketPath, proof, finished: new Date().toISOString()};
+    await save(path.join(__dirname, 'current-acquisition.json'), current);
+    let retirement;
+    const retire = () => retirement ||= (async () => {
+      const latest = memoryController.report;
+      const retained = latest.retainedMemory;
+      const live = memoryController.state();
+      if (!executionDone) {
+        // SIGINT/SIGTERM asks the endpoint itself to stop. Once that path has
+        // won, its execution promise owns restoration and must finish before
+        // the host bridge closes; the socket may already be absent.
+        if (control?.stopping()) {
+          await execution;
+        } else {
+          if (!latest.memoryControl?.ready || latest.placementUncertain ||
+              retained?.pending || latest.memoryControl.pending ||
+              (live.threads.length &&
+                !hasParkedStage2Pool({...latest, retained: live})) ||
+              retained?.promoted && (!retained.ready || !retained.canonical || !retained.zeroCountVerified))
             throw Error('The retained endpoint cannot be retired from its current state');
           const state = latest.nativeRo;
           if (state?.worker && !state.worker.joined) throw Error('A native worker is still pending');
-          const result = await request(current.socketPath, { command: 'retire' });
-          if (!result.retired && !result.retiring) throw Error('The retained endpoint did not retire');
-          const deadline = Date.now() + 60000;
-          while (!exited && Date.now() < deadline) await delay(100);
-          if (!exited) throw Error('FS cleanup timed out; inspect ' + reportFile);
-          const final = await read(reportFile);
-          if (exited.code !== 0 || !final.cleanedUp || final.cleanupError)
-            throw Error('FS resources did not clean up completely; inspect ' + reportFile);
-          return { cleanedUp: true, report: reportFile };
-        },
-      };
-    } catch (error) {
-      if (!deadlineHandled) await abandon();
-      lastError = error;
-      let retry = {eligible: false, reasons: ['no-final-report']};
-      if (!deadlineHandled && !spawnError && exited && reportFile) {
-        try {
-          const final = await read(reportFile);
-          retry = qualifyCleanCandidateRetry(final, a.session, exited);
-        } catch (readError) {
-          retry = {eligible: false, reasons: ['final-report-read: ' + readError.message]};
+          const result = await memoryController.request({command: 'retire'});
+          if (!result.retired && !result.retiring)
+            throw Error('The retained endpoint did not retire');
         }
       }
-      attemptRows.push({report: reportFile || null, log: logFile, exit: exited || null,
-        retry, error: error.message});
-      if (attempt === MAX_ATTEMPTS - 1 || !retry.eligible ||
-          Date.now() + 1000 >= overallDeadline) break;
-      await save(path.join(__dirname, 'acquisition-supervisor.json'),
-        {stage: 'guarded-retry', attempts: attemptRows, maxAttempts: MAX_ATTEMPTS});
-      await delay(1000);
+      // Recursive removal and commit of the probe tree can legitimately take
+      // more than a minute. Await this process's controller instead of polling.
+      let timeout;
+      try {
+        await Promise.race([execution, new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(Error(
+            'FS cleanup timed out; inspect ' + reportFile)), 5 * 60 * 1000);
+        })]);
+      } finally {clearTimeout(timeout);}
+      const final = memoryController.report;
+      if (executionError || !final.cleanedUp || final.cleanupError)
+        throw Error('FS resources did not clean up completely; inspect ' + reportFile);
+      return {cleanedUp: true, report: reportFile};
+    })();
+    return {
+      ...current, abandon,
+      requestMemory: memoryController.request,
+      memoryController,
+      reportState: report,
+      retire,
+    };
+  } catch (error) {
+    await abandon();
+    if (reportFile) {
+      try {
+        const final = memoryController?.report || await read(reportFile);
+        const threads = final.retained?.threads;
+        error.acquisitionReport = reportFile;
+        error.acquisitionState = final;
+        error.acquisitionCleanedUp = final.cleanedUp === true && !final.cleanupError &&
+          !final.placementUncertain && !final.replayUnsafe &&
+          Array.isArray(threads) && threads.length === 0 &&
+          !final.memoryControl?.pending && !final.retainedMemory?.pending;
+      } catch {}
     }
+    throw error;
   }
-  throw lastError;
 }
 
-module.exports = { start };
+module.exports = {start};

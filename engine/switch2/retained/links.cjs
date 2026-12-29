@@ -1,13 +1,23 @@
 // These are candidates from captured native bytes, not inferred mappings.
-function linksFrom(bytes, address, seed) {
-  const links = [];
-  for (let offset = (0x4000 - address % 0x4000) % 0x4000; offset + 64 <= bytes.length; offset += 0x4000) {
-    const value = Number(bytes.readBigUInt64LE(offset));
-    if (!Number.isSafeInteger(value) || value <= 2 ** 32 || value >= 2 ** 39 ||
-        value % 0x4000 || Math.abs(value - seed) >= 0x2000000) continue;
-    links.push({source: address + offset, value,
-      zeroTail: !bytes.subarray(offset + 8, offset + 64).some(Boolean)});
-  }
-  return links;
+const {MIN_FS_ADDRESS, FS_ADDRESS_LIMIT} =
+  require('../memory/address-range.cjs');
+const {ALLOCATOR_LAYOUTS} = require('./cache-discovery.cjs');
+
+function allocatorNode(bytes, offset, address) {
+  if (!Buffer.isBuffer(bytes) || !Number.isSafeInteger(offset) || offset < 0 || offset + 64 > bytes.length)
+    return {valid: false};
+  const next = Number(bytes.readBigUInt64LE(offset));
+  const previous = Number(bytes.readBigUInt64LE(offset + 8));
+  const extent = Number(bytes.readBigUInt64LE(offset + 16));
+  const profile = ALLOCATOR_LAYOUTS.find(item =>
+    next % 0x100000 === item.linkResidue);
+  const valid = Number.isSafeInteger(next) && next >= MIN_FS_ADDRESS &&
+    next < FS_ADDRESS_LIMIT &&
+    Boolean(profile) &&
+    next === previous &&
+    extent === 0xe00000;
+  return {valid, profile: profile?.name, next, previous, extent,
+    observedHex: bytes.subarray(offset, offset + 64).toString('hex')};
 }
-module.exports = {linksFrom};
+
+module.exports = {allocatorNode};
